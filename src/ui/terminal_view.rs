@@ -10,6 +10,7 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{TermMode, viewport_to_point};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
+use egui::emath::GuiRounding as _;
 use egui::{
     Color32, CursorIcon, Event, EventFilter, Id, Key, Painter, PointerButton, Pos2, Rect, Sense,
     Stroke, Ui, WidgetInfo, WidgetType, pos2, vec2,
@@ -664,19 +665,24 @@ fn block_part(c: char) -> Option<[f32; 4]> {
     })
 }
 
+/// The corner of the cell that a triangle leaves empty, counted clockwise from the top left.
+fn empty_corner(c: char) -> Option<usize> {
+    "◢◣◤◥".chars().position(|triangle| triangle == c)
+}
+
 /// Characters that have to touch their neighbours are drawn as shapes instead of glyphs.
 fn is_shape(c: char) -> bool {
-    matches!(c, '\u{2500}'..='\u{259F}' | '\u{E0B0}' | '\u{E0B2}')
-        && (box_arms(c).is_some() || block_part(c).is_some() || c >= '\u{E0B0}')
+    box_arms(c).is_some()
+        || block_part(c).is_some()
+        || empty_corner(c).is_some()
+        || matches!(c, '\u{E0B0}' | '\u{E0B2}')
 }
 
 fn shape(painter: &Painter, r: Rect, c: char, color: Color32) {
     if let Some([x0, y0, x1, y1]) = block_part(c) {
         let at = |x: f32, y: f32| {
-            pos2(
-                (r.left() + r.width() * x).round(),
-                (r.top() + r.height() * y).round(),
-            )
+            let p = pos2(r.left() + r.width() * x, r.top() + r.height() * y);
+            p.round_to_pixels(painter.pixels_per_point())
         };
         painter.rect_filled(Rect::from_min_max(at(x0, y0), at(x1, y1)), 0.0, color);
     } else if let Some([left, right, up, down]) = box_arms(c) {
@@ -697,6 +703,17 @@ fn shape(painter: &Painter, r: Rect, c: char, color: Color32) {
         bar(right, true, center.x, r.right());
         bar(up, false, r.top(), center.y + f32::from(up));
         bar(down, false, center.y, r.bottom());
+    } else if let Some(empty) = empty_corner(c) {
+        // The same pixels as for blocks, so that no gap shows where the two meet.
+        let r = r.round_to_pixels(painter.pixels_per_point());
+        let mut corners = vec![
+            r.left_top(),
+            r.right_top(),
+            r.right_bottom(),
+            r.left_bottom(),
+        ];
+        corners.remove(empty);
+        painter.add(egui::Shape::convex_polygon(corners, color, Stroke::NONE));
     } else {
         let points = if c == '\u{E0B0}' {
             vec![r.left_top(), r.right_center(), r.left_bottom()]
@@ -730,9 +747,11 @@ mod tests {
 
     #[test]
     fn every_shape_can_be_drawn() {
-        for c in ['─', '╭', '█', '▌', '\u{E0B0}'] {
+        for c in ['─', '╭', '█', '▌', '◢', '◥', '\u{E0B0}'] {
             assert!(is_shape(c));
         }
+        // The triangle at the bottom right leaves the top left empty.
+        assert_eq!((empty_corner('◢'), empty_corner('◤')), (Some(0), Some(2)));
         assert!(!is_shape('═') && !is_shape('a') && !is_shape('░'));
     }
 }
