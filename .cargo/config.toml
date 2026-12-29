@@ -1,0 +1,4 @@
+[env]
+# Only matters on Windows: lets aws-lc-sys (HTTPS) use the assembled files it comes with, so that
+# nobody has to install NASM to build Delta.
+AWS_LC_SYS_PREBUILT_NASM = "1"

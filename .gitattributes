@@ -1,0 +1,10 @@
+# The same line endings everywhere: these files are compiled into the program.
+* text=auto eol=lf
+# Windows PowerShell and cmd read these either way, but editors there expect CRLF.
+*.bat text eol=crlf
+
+*.ttf binary
+*.otf binary
+*.png binary
+*.ico binary
+*.rgba binary

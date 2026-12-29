@@ -1,0 +1,30 @@
+# Build output
+/target/
+/dist/
+**/*.rs.bk
+*.pdb
+
+# Logs, profiles and crash dumps
+*.log
+perf.data
+perf.data.old
+flamegraph.svg
+core.[0-9]*
+*.dmp
+
+# Personal settings of tools
+.claude/
+CLAUDE.local.md
+.env
+.env.*
+!.env.example
+.idea/
+.vscode/
+*.code-workspace
+
+# Left behind by editors and systems
+*~
+*.sw[op]
+.DS_Store
+Thumbs.db
+desktop.ini

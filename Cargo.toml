@@ -1,0 +1,82 @@
+[package]
+name = "delta"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Delta: a fast, native code editor that looks and feels like VS Code"
+license = "MIT"
+default-run = "delta"
+
+[lib]
+name = "delta_editor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "delta"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.35", default-features = false, features = ["glow", "wayland", "x11", "accesskit"] }
+egui = "0.35"
+alacritty_terminal = "0.26"
+anyhow = "1"
+dirs = "6"
+fontdb = "0.23"
+ignore = "0.4"
+jiff = "1.1"
+notify = "8"
+regex = "1"
+rfd = "0.17"
+ropey = { version = "1.6", default-features = false, features = ["simd"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+similar = "2"
+syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-onig"] }
+two-face = { version = "0.5", default-features = false, features = ["syntect-onig"] }
+trash = "5"
+unicode-width = "0.2"
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+resvg = { version = "0.51", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }
+sha2 = { version = "0.11.3", default-features = false }
+base64 = "0.23.1"
+webbrowser = "1.2"
+flate2 = { version = "1.2", default-features = false, features = ["zlib-rs"] }
+pulldown-cmark = { version = "0.13.6", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+let_underscore_must_use = "deny"
+allow_attributes_without_reason = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "unwind"
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[target.'cfg(windows)'.dependencies]
+sysinfo = { version = "0.38.4", default-features = false, features = ["system"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1.34"
