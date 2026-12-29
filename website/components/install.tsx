@@ -19,15 +19,16 @@ const WAYS = [
   { way: "make", name: "With make" },
 ] as const
 
-const TEXTS: Record<Platform, { unpack: string; open: string }> = {
+const TEXTS: Record<Platform, { install: string; open: string }> = {
   linux: {
-    unpack:
+    install:
       "Paste this into a terminal. It adds the command delta and an entry in your menu, only for you and without root.",
     open: "Take any folder you like, or start Delta from the menu. If the command is not found, log out and in again, or add ~/.local/bin to your PATH.",
   },
   windows: {
-    unpack: "Paste this into PowerShell. It needs no administrator.",
-    open: "Then right-click Delta in the taskbar and pin it there. Delta is not signed yet, so Windows may warn you the first time: choose “More info”, then “Run anyway”.",
+    install:
+      "Open PowerShell from the Start menu and paste this. It adds Delta to the Start menu and puts its icon on the desktop, only for you and without an administrator.",
+    open: "Double-click Delta on the desktop, or search for it in the Start menu. This command does the same. Delta is not signed yet, so Windows may warn you the first time: choose “More info”, then “Run anyway”.",
   },
 }
 
@@ -42,7 +43,7 @@ const INSTALLED: Record<Platform, string> = {
   linux:
     "This builds Delta, which takes a few minutes the first time, and adds the command delta and an entry in your menu. If the command is not found, add ~/.local/bin to your PATH.",
   windows:
-    "This builds Delta, which takes a few minutes the first time, and adds it to the Start menu. New terminals know the command delta.",
+    "This builds Delta, which takes a few minutes the first time, and adds it to the Start menu and the desktop. New terminals know the command delta.",
 }
 
 /** From the download to the first folder, for the system of the visitor. */
@@ -62,7 +63,7 @@ export function Install() {
           <p className="mt-5 max-w-[24rem] text-ash">
             No account, no setup wizard.{" "}
             {way === "download"
-              ? "To get a newer version later, do the same again."
+              ? "To get a newer version later, delete the old download and do the same again."
               : "To get a newer version later, run git pull and make install in the folder."}
           </p>
           <Tabs.List
@@ -129,8 +130,8 @@ function DownloadSteps({ platform }: { platform: Platform }) {
           Download, {megabytes} MB
         </Button>
       </Step>
-      <Step number={2} name="Unpack it" text={TEXTS[platform].unpack}>
-        <Command>{commands[platform].unpack}</Command>
+      <Step number={2} name="Install it" text={TEXTS[platform].install}>
+        <Command>{commands[platform].install}</Command>
       </Step>
       <Step number={3} name="Open it" text={TEXTS[platform].open}>
         <Command>{commands[platform].open}</Command>

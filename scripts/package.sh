@@ -33,7 +33,9 @@ tar --create --gzip --owner=0 --group=0 --numeric-owner --directory "$stage/linu
 if [ -f dist/delta.exe ]; then
     windows=$stage/windows
     install -Dm 644 dist/delta.exe "$windows/delta.exe"
-    install -Dm 644 -t "$windows/licenses" LICENSE NOTICE assets/fonts/*-OFL.txt assets/fonts/*-LICENSE.txt
+    install -Dm 644 scripts/delta-setup.ps1 "$windows/delta-setup.ps1"
+    # One file, so that removing Delta has nothing to search for.
+    tail -n +1 LICENSE NOTICE assets/fonts/*-OFL.txt assets/fonts/*-LICENSE.txt > "$windows/delta-licenses.txt"
     (cd "$windows" && zip -qr "$OLDPWD/$stage/windows.zip" .)
     mv "$stage/windows.zip" "$downloads/delta-windows-x86_64.zip"
 else

@@ -26,14 +26,16 @@ export const downloads = {
 export type Platform = keyof typeof downloads
 
 /** What to type after the download. The commands expect the file where browsers put it. */
-export const commands: Record<Platform, { unpack: string; open: string }> = {
+export const commands: Record<Platform, { install: string; open: string }> = {
   linux: {
-    unpack: "tar -xzf ~/Downloads/delta-linux-x86_64.tar.gz -C ~/.local --strip-components=1",
+    install: "tar -xzf ~/Downloads/delta-linux-x86_64.tar.gz -C ~/.local --strip-components=1",
     open: "delta ~/project",
   },
   windows: {
-    unpack:
-      'Expand-Archive "$HOME\\Downloads\\delta-windows-x86_64.zip" "$env:LOCALAPPDATA\\Programs\\Delta" -Force',
+    install: [
+      'Expand-Archive "$HOME\\Downloads\\delta-windows-x86_64.zip" "$env:TEMP\\delta" -Force',
+      'powershell -ExecutionPolicy Bypass -File "$env:TEMP\\delta\\delta-setup.ps1"',
+    ].join("\n"),
     open: 'start "$env:LOCALAPPDATA\\Programs\\Delta\\delta.exe"',
   },
 }

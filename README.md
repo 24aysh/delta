@@ -29,7 +29,7 @@ Then, in the folder of Delta:
 
 ```powershell
 make              # builds dist\delta.exe
-make install      # also installs it, with a Start menu entry
+make install      # also installs it, with a Start menu entry and a desktop icon
 make uninstall    # removes it again; settings stay
 ```
 

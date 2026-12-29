@@ -19,15 +19,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $built = Join-Path $root 'dist\delta.exe'
-if (-not $Prefix) {
-    $Prefix = Join-Path $env:LOCALAPPDATA 'Programs\Delta'
-}
-$Prefix = [IO.Path]::GetFullPath($Prefix)
-$installed = Join-Path $Prefix 'delta.exe'
-
-function Get-Shortcut {
-    Join-Path ([Environment]::GetFolderPath('Programs')) 'Delta.lnk'
-}
+# Brings the functions that install and remove Delta. The download for Windows has the same file.
+. (Join-Path $PSScriptRoot 'delta-setup.ps1') -Prefix $Prefix
 
 function Invoke-Cargo {
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
@@ -48,30 +41,6 @@ function Invoke-Cargo {
     }
 }
 
-# Windows does not replace a program that is running, but lets it be renamed.
-function Copy-Program([string] $From, [string] $To) {
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $To) | Out-Null
-    Remove-OldProgram $To
-    if (Test-Path -LiteralPath $To) {
-        try {
-            Remove-Item -LiteralPath $To -Force
-        } catch {
-            Move-Item -LiteralPath $To -Destination ($To + '.' + [Guid]::NewGuid().ToString('N') + '.old')
-            Write-Host 'Delta is running. Close and reopen it to use the new version.'
-        }
-    }
-    Copy-Item -LiteralPath $From -Destination $To
-}
-
-function Remove-OldProgram([string] $Path) {
-    $folder = Split-Path -Parent $Path
-    if (Test-Path -LiteralPath $folder) {
-        # One that is still running stays until the next time.
-        Get-ChildItem -LiteralPath $folder -Filter 'delta.exe.*.old' |
-            Remove-Item -Force -ErrorAction SilentlyContinue
-    }
-}
-
 function Build-Delta {
     Push-Location -LiteralPath $root
     try {
@@ -87,67 +56,6 @@ function Build-Delta {
     Write-Host "Built dist\delta.exe ($size MB)"
 }
 
-# Changes the PATH of the user. [Environment]::SetEnvironmentVariable alone would replace entries such
-# as %USERPROFILE%\bin by what they mean at the moment.
-function Edit-UserPath([scriptblock] $Change) {
-    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
-    try {
-        $keep = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
-        $before = [string] $key.GetValue('Path', '', $keep)
-        $entries = @($before -split ';' | Where-Object { $_ })
-        $after = @(& $Change $entries) -join ';'
-        if ($after -eq $before) {
-            return
-        }
-        $key.SetValue('Path', $after, [Microsoft.Win32.RegistryValueKind]::ExpandString)
-    } finally {
-        $key.Close()
-    }
-    # Tells running programs that the environment has changed.
-    [Environment]::SetEnvironmentVariable('DeltaInstaller', $null, 'User')
-}
-
-function Install-Delta {
-    Build-Delta
-    Copy-Program $built $installed
-
-    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut((Get-Shortcut))
-    $shortcut.TargetPath = $installed
-    $shortcut.WorkingDirectory = $HOME
-    $shortcut.Description = 'Code editor'
-    $shortcut.Save()
-
-    Edit-UserPath {
-        param($entries)
-        if ($entries -contains $Prefix) { $entries } else { $entries + $Prefix }
-    }
-    Write-Host "Installed Delta to $Prefix"
-    Write-Host 'It is in the Start menu. New terminals also know it as "delta".'
-}
-
-function Uninstall-Delta {
-    if (Test-Path -LiteralPath $installed) {
-        try {
-            Remove-Item -LiteralPath $installed -Force
-        } catch {
-            throw 'Delta is still running. Close it and try again.'
-        }
-    }
-    Remove-OldProgram $installed
-    # Only if there is nothing else in it.
-    if ((Test-Path -LiteralPath $Prefix) -and -not (Get-ChildItem -LiteralPath $Prefix -Force)) {
-        Remove-Item -LiteralPath $Prefix
-    }
-    $shortcut = Get-Shortcut
-    if (Test-Path -LiteralPath $shortcut) {
-        Remove-Item -LiteralPath $shortcut
-    }
-    Edit-UserPath { param($entries) $entries | Where-Object { $_ -ne $Prefix } }
-    Write-Host 'Removed Delta. Your settings and extensions are still in these folders:'
-    Write-Host "  $(Join-Path $env:APPDATA 'delta')"
-    Write-Host "  $(Join-Path $env:LOCALAPPDATA 'delta')"
-}
-
 try {
     switch ($Task) {
         'build' { Build-Delta }
@@ -155,7 +63,10 @@ try {
             Build-Delta
             & $built @Open
         }
-        'install' { Install-Delta }
+        'install' {
+            Build-Delta
+            Install-Delta $built
+        }
         'help' {
             Select-String -LiteralPath (Join-Path $root 'Makefile') -Pattern '^([a-z]+):.*## (.*)' |
                 ForEach-Object {

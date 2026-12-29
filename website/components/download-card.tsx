@@ -75,11 +75,11 @@ function Card({ platform, onSteps }: { platform: Platform; onSteps: () => void }
         </Dialog.Title>
         <Dialog.Description className="mt-1.5 text-ash" role="status">
           {started
-            ? "The download has started. When it is done, unpack it with this command:"
+            ? "The download has started. When it is done, install it with this:"
             : "Version 0.1, free and open source."}
         </Dialog.Description>
         {started ? (
-          <Command className="mt-5">{commands[platform].unpack}</Command>
+          <Command className="mt-5">{commands[platform].install}</Command>
         ) : (
           <dl className="mt-5 divide-y divide-line border-y border-line text-[15px]">
             {facts.map(([what, value]) => (
