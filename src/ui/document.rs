@@ -6,10 +6,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use egui::{Mesh, Pos2, Rect, Vec2, pos2, vec2};
+use ropey::Rope;
 
 use super::inertia::Stretch;
 use super::preview::Preview;
 use super::suggest::Suggest;
+use super::theme::Theme;
+use crate::core::backup::Backup;
 use crate::core::buffer::Buffer;
 use crate::core::diff::{self, Change};
 use crate::core::editing::{Cursors, EditContext, Indent};
@@ -38,11 +41,15 @@ pub struct Document {
     /// The file disappeared from disk while it was open.
     pub deleted: bool,
     /// Committed contents, when the file is tracked by git.
-    pub head: Option<String>,
+    head: Option<Arc<str>>,
     pub changes: Vec<Change>,
     changes_version: Option<u64>,
+    /// A worker thread is looking for the changes.
+    is_comparing: bool,
     seen_version: u64,
     pub edited_at: Option<Instant>,
+    /// The version that was last tried to save automatically.
+    pub auto_saved: Option<u64>,
 }
 
 impl Document {
@@ -102,7 +109,9 @@ impl Document {
             head: None,
             changes: Vec::new(),
             changes_version: None,
+            is_comparing: false,
             edited_at: None,
+            auto_saved: None,
         }
     }
 
@@ -169,39 +178,86 @@ impl Document {
         Ok(())
     }
 
+    /// What has to be known to bring back the text later, without the text itself.
+    pub fn backup(&self) -> Backup {
+        Backup {
+            path: self.path.clone(),
+            title: self.title.clone(),
+            lang: self.lang.id.to_owned(),
+            mtime: self.mtime,
+            text: String::new(),
+        }
+    }
+
+    /// Brings back unsaved text. Saving asks if the file was changed since then.
+    pub fn restore(&mut self, backup: &Backup) {
+        let fresh = Buffer::from_text(&backup.text);
+        self.buffer.eol = fresh.eol;
+        self.buffer.bom = fresh.bom;
+        self.buffer.set_text(&fresh.rope().to_string(), &[]);
+        if self.path.is_none() {
+            self.set_language(lang::by_id(&backup.lang));
+        }
+        if self.buffer.is_dirty() {
+            self.mtime = backup.mtime;
+        } else if self.path.is_some() && self.mtime.is_none() {
+            // The file is gone, and an empty one is a change as well.
+            self.buffer.mark_unsaved();
+        }
+    }
+
     pub fn set_head(&mut self, head: Option<String>) {
-        if self.head != head {
-            self.head = head;
+        if self.head.as_deref() != head.as_deref() {
+            self.head = head.map(Into::into);
             self.changes_version = None;
         }
     }
 
-    /// Notes edits and refreshes the change bars once typing pauses.
-    /// Returns how long to wait when a refresh is still due.
-    pub fn tick(&mut self) -> Option<Duration> {
+    /// Takes over the change bars that were asked for by [`Tick::Compare`].
+    pub fn compared(&mut self, changes: Vec<Change>) {
+        self.is_comparing = false;
+        if self.head.is_some() {
+            self.changes = changes;
+        }
+    }
+
+    /// Notes edits, and says what has to be done for the change bars, once typing pauses.
+    pub fn tick(&mut self) -> Tick {
         const PAUSE: Duration = Duration::from_millis(200);
         let version = self.buffer.version();
         if version != self.seen_version {
             self.seen_version = version;
             self.edited_at = Some(Instant::now());
         }
-        if self.changes_version == Some(version) {
-            return None;
+        if self.changes_version == Some(version) || self.is_comparing {
+            return Tick::Idle;
         }
         if self.changes_version.is_some()
             && let Some(wait) = self.edited_at.and_then(|t| PAUSE.checked_sub(t.elapsed()))
         {
-            return Some(wait);
+            return Tick::Wait(wait);
         }
-        self.changes = match &self.head {
-            Some(head) if self.buffer.len_lines() < MAX_DIFF_LINES => {
-                diff::changes(head, &self.buffer.rope().to_string())
-            }
-            _ => Vec::new(),
-        };
         self.changes_version = Some(version);
-        None
+        match &self.head {
+            Some(head) if self.buffer.len_lines() < MAX_DIFF_LINES => {
+                self.is_comparing = true;
+                Tick::Compare(Arc::clone(head), self.buffer.rope().clone())
+            }
+            _ => {
+                self.changes.clear();
+                Tick::Idle
+            }
+        }
     }
+}
+
+/// What a document needs for its change bars.
+pub enum Tick {
+    Idle,
+    /// Another look after this time.
+    Wait(Duration),
+    /// The committed text and the one of now, to be compared on a worker thread.
+    Compare(Arc<str>, Rope),
 }
 
 /// Makefiles and Go need tabs whatever the settings say.
@@ -373,6 +429,15 @@ pub struct DiffView {
     pub old: Side,
     pub new: Side,
     pub rows: Vec<diff::Row>,
+    pub changes: Vec<RowChange>,
+}
+
+/// Rows of a comparison that belong together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowChange {
+    pub rows: std::ops::Range<usize>,
+    pub removes: bool,
+    pub adds: bool,
 }
 
 pub struct Side {
@@ -388,19 +453,41 @@ impl Side {
             buffer,
         }
     }
+
+    /// Colors the lines before `until`. Returns whether some are left for the next frame.
+    pub fn advance(&mut self, until: usize, theme: &Theme) -> bool {
+        const SLICE: Duration = Duration::from_millis(6);
+        self.highlighter
+            .advance(&self.buffer, &theme.tokens, until, SLICE)
+    }
 }
 
 impl DiffView {
-    pub fn new(path: PathBuf, staged: bool, old: &str, new: &str) -> Self {
+    /// `rows` is what [`diff::side_by_side`] finds for the two texts.
+    pub fn new(path: PathBuf, staged: bool, old: &str, new: &str, rows: Vec<diff::Row>) -> Self {
+        let mut changes: Vec<RowChange> = Vec::new();
+        for (i, row) in rows.iter().enumerate().filter(|(_, row)| row.changed) {
+            let (removes, adds) = (row.old.is_some(), row.new.is_some());
+            match changes.last_mut() {
+                Some(last)
+                    if last.rows.end == i && (last.removes, last.adds) == (removes, adds) =>
+                {
+                    last.rows.end = i + 1;
+                }
+                _ => changes.push(RowChange {
+                    rows: i..i + 1,
+                    removes,
+                    adds,
+                }),
+            }
+        }
         let lang = lang::detect(Some(&path), "");
         let kind = if staged { "Index" } else { "Working Tree" };
         let (old, new) = (Side::new(old, lang), Side::new(new, lang));
         Self {
             title: format!("{} ({kind})", files::file_name(&path)),
-            rows: diff::side_by_side(
-                &old.buffer.rope().to_string(),
-                &new.buffer.rope().to_string(),
-            ),
+            rows,
+            changes,
             path,
             staged,
             old,

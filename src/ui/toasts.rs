@@ -7,6 +7,7 @@ use egui::{Align2, Area, Id, Order, Rect, Sense, Ui, Vec2, pos2, vec2};
 use super::app::App;
 use super::codicon;
 use super::draw::{self, IconButton, Text};
+use super::fonts;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
@@ -76,6 +77,7 @@ impl App {
             job.append(&toast.text, 0.0, Text::new(theme.notification_fg).format());
             job.wrap.max_width = width - 80.0;
             job.wrap.max_rows = 8;
+            fonts::note_text(&job.text);
             let galley = ui.painter().layout_job(job);
             let height = (galley.size().y + 24.0).max(42.0);
             let pos = pos2(screen.right() - width - 14.0, bottom - height);

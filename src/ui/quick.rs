@@ -12,6 +12,7 @@ use super::app::{Action, App};
 use super::codicon;
 use super::commands::Cmd;
 use super::draw::{self, Input, Text};
+use super::fonts;
 use super::keymap::Keymap;
 use super::suggest;
 use super::theme;
@@ -735,6 +736,7 @@ impl App {
                             highlight,
                         );
                         draw::truncate(&mut job, right - x);
+                        fonts::note_text(&job.text);
                         let galley = painter.layout_job(job);
                         let area =
                             Rect::from_min_max(pos2(x, row.top()), pos2(right, row.bottom()));

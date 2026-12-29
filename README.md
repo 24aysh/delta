@@ -50,7 +50,8 @@ Studio Installer.
 ## What it does
 
 - **Editing:** several cursors, undo, find and replace with regular expressions, bracket matching,
-  minimap, split editors, tabs with preview, auto save. Files that were open come back.
+  minimap, split editors, tabs with preview, auto save. Files that were open come back,
+  and so does unsaved text if Delta or the computer stopped unexpectedly.
 - **Word wrap:** `Alt+Z` or View > Word Wrap. Long lines then continue on the next row, below their
   indentation. It is the setting `editor.wordWrap`, so it stays on until you turn it off.
 - **Markdown preview:** `Ctrl+Shift+V`, or `Ctrl+K V` to have it beside the text, where it follows
@@ -65,7 +66,8 @@ Studio Installer.
 - **Running code:** `Ctrl+Alt+N`, `F5` or the ▷ button runs the file in the terminal.
 - **Python environments:** the status bar shows the interpreter of a Python file. Click it to select
   another.
-- **Search** in all files, with replace, and a **source control** view for git.
+- **Search** in all files, with replace, and a **source control** view for git, with
+  the old and new text next to each other.
 - **Snippets** in VS Code's format, bundled ones and your own.
 - **Extensions** from Open VSX: color themes, file icons, snippets and language servers.
 - **Themes:** 47 are included, most of them dark: Dark Modern, Dracula, Tokyo Night,

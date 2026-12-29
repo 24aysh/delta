@@ -1,6 +1,7 @@
 //! Font setup: bundled fonts first, then whatever the system offers for missing glyphs.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use egui::{FontData, FontDefinitions, FontFamily, FontId};
 
@@ -106,6 +107,37 @@ const CJK: &[&str] = &[
     "PingFang SC",
 ];
 
+/// Whether Chinese, Japanese or Korean text was drawn. The font for it is large, so it is only
+/// loaded then. What draws text knows no application, hence the static.
+static CJK_DRAWN: AtomicBool = AtomicBool::new(false);
+
+/// Looks for text that needs another font. Everything that draws text of files calls this.
+pub fn note_text(text: &str) {
+    if !text.is_ascii() {
+        text.chars().for_each(note_char);
+    }
+}
+
+pub fn note_char(c: char) {
+    let is_cjk = matches!(
+        c,
+        '\u{1100}'..='\u{11FF}' | '\u{2E80}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FFEF}' | '\u{20000}'..='\u{3FFFF}'
+    );
+    if is_cjk {
+        CJK_DRAWN.store(true, Ordering::Relaxed);
+    }
+}
+
+pub fn needs_cjk() -> bool {
+    CJK_DRAWN.load(Ordering::Relaxed)
+}
+
+/// Whether egui can read a font. It ends the program if not.
+pub fn is_readable(data: &[u8], index: u32) -> bool {
+    skrifa::FontRef::from_index(data, index).is_ok()
+}
+
 /// Reads fonts from disk. Slow: call it from a worker thread.
 pub fn load_system(editor: &str, terminal: &str, cjk: bool) -> SystemFonts {
     let mut db = fontdb::Database::new();
@@ -117,6 +149,9 @@ pub fn load_system(editor: &str, terminal: &str, cjk: bool) -> SystemFonts {
         };
         let id = db.query(&query)?;
         let (data, index) = db.with_face_data(id, |data, index| (data.to_vec(), index))?;
+        if !is_readable(&data, index) {
+            return None;
+        }
         Some(Found {
             name: format!("system:{family}"),
             data,

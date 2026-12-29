@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use egui::{Rect, Ui};
+use egui::{Rect, Ui, pos2};
 use ropey::Rope;
 use serde_json::Value;
 
@@ -19,7 +19,7 @@ use super::quick::{Found, Quick};
 use super::snippets::Trigger;
 use super::suggest::{Accepted, Asked, Item, Source};
 use crate::core::buffer::{Buffer, Delta, Edit, Selection};
-use crate::core::editing::word_at;
+use crate::core::editing::{short_word_at, word_at};
 use crate::core::files::{self, Contents};
 use crate::core::snippet::Replace;
 use crate::lsp::{
@@ -89,6 +89,7 @@ pub enum Ask {
         id: u64,
     },
     Problems {
+        server: u64,
         doc: DocId,
         path: PathBuf,
     },
@@ -105,6 +106,20 @@ pub struct Link {
     pub range: Range<usize>,
     places: Vec<Location>,
     encoding: Encoding,
+}
+
+/// Where a popup about the text from `start` to `end` points to: the start of what is visible of
+/// it. The first letters can be scrolled out of view.
+fn shown_part(text: Rect, start: Rect, end: Rect) -> Option<Rect> {
+    let one_row = start.top() == end.top();
+    let gone = end.bottom() < text.top()
+        || start.top() > text.bottom()
+        || (one_row && (end.left() <= text.left() || start.left() > text.right()));
+    let corner = pos2(
+        start.left().clamp(text.left(), text.right()),
+        start.top().max(text.top()),
+    );
+    (!gone).then(|| Rect::from_min_size(corner, start.size()))
 }
 
 /// Said instead of changing the wrong place.
@@ -187,13 +202,27 @@ fn moved_edits(
             edit.text.replace("\r\n", "\n"),
         )
     });
-    Some(moved.collect())
+    let moved: Vec<Edit> = moved.collect();
+    are_apart(&moved).then_some(moved)
 }
 
-fn plain_edits(rope: &Rope, encoding: Encoding, edits: &[TextEdit]) -> Vec<Edit> {
+/// Whether no two edits change the same text. Servers must not send such, but some do.
+fn are_apart(edits: &[Edit]) -> bool {
+    edits
+        .windows(2)
+        .all(|pair| pair[0].range.end <= pair[1].range.start)
+}
+
+/// Fails if two of them change the same text.
+fn plain_edits(rope: &Rope, encoding: Encoding, edits: &[TextEdit]) -> anyhow::Result<Vec<Edit>> {
     let convert =
         |e: &TextEdit| Edit::new(encoding.range(rope, e.span), e.text.replace("\r\n", "\n"));
-    edits.iter().map(convert).collect()
+    let edits: Vec<Edit> = edits.iter().map(convert).collect();
+    anyhow::ensure!(
+        are_apart(&edits),
+        "the language server sent changes that contradict each other, so they were not made"
+    );
+    Ok(edits)
 }
 
 /// Places in files, with the line of text at each. Reads files that are not open.
@@ -298,9 +327,11 @@ impl App {
         if suggest.incomplete.is_empty() {
             return;
         }
-        let popup = suggest.id;
-        self.languages
-            .cancel(|a| matches!(a, Ask::Completion { .. }));
+        let (popup, servers) = (suggest.id, suggest.incomplete.clone());
+        // The others may still be busy with their first answer, which stays good.
+        self.languages.cancel(
+            |a| matches!(a, Ask::Completion { asked, .. } if servers.contains(&asked.server)),
+        );
         self.ask_completions(popup, head, None, true);
     }
 
@@ -546,7 +577,7 @@ impl App {
             return;
         };
         let (id, version) = (doc.id, doc.buffer.version());
-        let mut range = word_at(&doc.buffer, at);
+        let mut range = short_word_at(&doc.buffer, at);
         let here: Vec<Problem> = self
             .problems
             .of(doc)
@@ -656,8 +687,9 @@ impl App {
             .get(&hover.doc)
             .filter(|d| d.buffer.version() == hover.version)?;
         let grid = tab.view.grid?;
-        let rect = grid.rect_of(&doc.buffer, &tab.view.rows, hover.range.start);
-        grid.text.intersects(rect).then_some(rect)
+        let rect_of = |at| grid.rect_of(&doc.buffer, &tab.view.rows, at);
+        let (start, end) = (rect_of(hover.range.start), rect_of(hover.range.end));
+        shown_part(grid.text, start, end)
     }
 
     fn follow_pointer(&mut self, ui: &Ui) {
@@ -723,13 +755,19 @@ impl App {
         if !ctrl || !known {
             self.languages.link = None;
         }
+        if !ctrl {
+            self.languages.link_asked = None;
+        }
         if ctrl && !known {
             self.ask_link(doc, version, at);
         }
 
         let wanted =
             self.settings.hover && !ctrl && !down && !suggesting && self.languages.hover.is_none();
-        let word = self.docs.get(&doc).map_or(0..0, |d| word_at(&d.buffer, at));
+        let word = self
+            .docs
+            .get(&doc)
+            .map_or(0..0, |d| short_word_at(&d.buffer, at));
         let has_problem = |app: &mut Self| {
             let Some(doc) = app.docs.get(&doc) else {
                 return false;
@@ -753,14 +791,18 @@ impl App {
         let Some(doc) = self.docs.get(&id) else {
             return;
         };
-        let range = word_at(&doc.buffer, at);
-        let same = |a: &Ask| matches!(a, Ask::Link { doc, version: v, range: r } if *doc == id && *v == version && *r == range);
-        if range.is_empty() || self.languages.pending.values().any(same) {
+        let range = short_word_at(&doc.buffer, at);
+        let place = (id, version, range.clone());
+        // Most words lead nowhere, and the answer will not change while the pointer rests there.
+        if range.is_empty() || self.languages.link_asked.as_ref() == Some(&place) {
             return;
         }
         let Some(path) = doc.path.clone() else { return };
         self.languages.cancel(|a| matches!(a, Ask::Link { .. }));
-        for server in self.languages.able(id, |c| c.definition) {
+        let servers = self.languages.able(id, |c| c.definition);
+        // Without any, one may still be starting.
+        self.languages.link_asked = (!servers.is_empty()).then_some(place);
+        for server in servers {
             let ask = Ask::Link {
                 doc: id,
                 version,
@@ -1165,6 +1207,11 @@ impl App {
     /// Carries out an edit that may span files. Open files are only changed in the editor; the
     /// others are written, as VS Code does. Returns whether everything worked.
     pub(super) fn apply_changes(&mut self, changes: Vec<Change>, encoding: Encoding) -> bool {
+        // Hundreds of files take seconds. Only if there is more to do than edits, the order counts
+        // and everything has to happen here.
+        if changes.iter().all(|c| matches!(c, Change::Edit { .. })) {
+            return self.apply_edits(changes, encoding);
+        }
         let (mut open, mut written, mut done) = (0, 0, true);
         for change in changes {
             let result = match change {
@@ -1173,12 +1220,14 @@ impl App {
                     if let Some(doc) = doc {
                         let edits = plain_edits(doc.buffer.rope(), encoding, &edits);
                         let id = doc.id;
-                        self.edit_doc(id, &edits);
-                        open += 1;
-                        Ok(())
+                        edits.map(|edits| {
+                            self.edit_doc(id, &edits);
+                            open += 1;
+                        })
                     } else {
                         written += 1;
-                        self.edit_on_disk(&path, encoding, &edits)
+                        self.may_write(&path)
+                            .and_then(|()| edit_on_disk(&path, encoding, &edits))
                     }
                 }
                 other => self.change_files(other),
@@ -1196,6 +1245,44 @@ impl App {
         done
     }
 
+    /// Edits the open files right away and the others on a worker thread.
+    fn apply_edits(&mut self, changes: Vec<Change>, encoding: Encoding) -> bool {
+        let is_open = |path: &Path| self.docs.values().find(|d| d.path.as_deref() == Some(path));
+        let (mut open, mut others) = (Vec::new(), Vec::new());
+        let mut fit = Ok(());
+        for change in changes {
+            let Change::Edit { path, edits, .. } = change else {
+                continue;
+            };
+            match is_open(&path) {
+                Some(doc) => match plain_edits(doc.buffer.rope(), encoding, &edits) {
+                    Ok(edits) => open.push((doc.id, edits)),
+                    Err(e) => fit = Err(e),
+                },
+                None => others.push((path, edits)),
+            }
+        }
+        let allowed = || others.iter().try_for_each(|(path, _)| self.may_write(path));
+        if let Err(e) = fit.and_then(|()| allowed()) {
+            self.error(format!("{e:#}"));
+            return false;
+        }
+        let count = open.len();
+        for (id, edits) in open {
+            self.edit_doc(id, &edits);
+        }
+        if !others.is_empty() {
+            self.spawn(move || {
+                let written = others
+                    .iter()
+                    .try_for_each(|(path, edits)| edit_on_disk(path, encoding, edits));
+                let text = format!("Changed {count} open files and {} others.", others.len());
+                Some(Message::Written(written.map(|()| text)))
+            });
+        }
+        true
+    }
+
     /// Whether a server may write a file: only those of the project.
     fn may_write(&self, path: &Path) -> anyhow::Result<()> {
         let inside = self
@@ -1211,22 +1298,6 @@ impl App {
             path.display()
         );
         Ok(())
-    }
-
-    fn edit_on_disk(
-        &self,
-        path: &Path,
-        encoding: Encoding,
-        edits: &[TextEdit],
-    ) -> anyhow::Result<()> {
-        self.may_write(path)?;
-        let Contents::Text(text) = files::read(path)?.0 else {
-            anyhow::bail!("{} is not a text file", path.display());
-        };
-        let mut buffer = Buffer::from_text(&text);
-        let edits = plain_edits(buffer.rope(), encoding, edits);
-        buffer.apply(&edits, &[], &[], crate::core::buffer::EditKind::Other);
-        files::write(path, &buffer.to_disk_string())
     }
 
     fn change_files(&mut self, change: Change) -> anyhow::Result<()> {
@@ -1385,7 +1456,10 @@ impl App {
                     && self.unchanged(&[(doc, version)])
                     && let Some(rope) = self.docs.get(&doc).map(|d| d.buffer.rope().clone())
                 {
-                    self.edit_doc(doc, &plain_edits(&rope, encoding, edits));
+                    match plain_edits(&rope, encoding, edits) {
+                        Ok(edits) => self.edit_doc(doc, &edits),
+                        Err(e) => self.error(format!("could not format the file: {e}")),
+                    }
                 }
                 if save.is_some() {
                     self.save_doc(doc, false);
@@ -1444,6 +1518,16 @@ impl App {
         }
         self.go_to_places(what, places, encoding, aside);
     }
+}
+
+fn edit_on_disk(path: &Path, encoding: Encoding, edits: &[TextEdit]) -> anyhow::Result<()> {
+    let Contents::Text(text) = files::read(path)?.0 else {
+        anyhow::bail!("{} is not a text file", path.display());
+    };
+    let mut buffer = Buffer::from_text(&text);
+    let edits = plain_edits(buffer.rope(), encoding, edits)?;
+    buffer.apply(&edits, &[], &[], crate::core::buffer::EditKind::Other);
+    files::write(path, &buffer.to_disk_string())
 }
 
 #[cfg(test)]
@@ -1527,5 +1611,49 @@ mod tests {
         let found = describe(&[place], Encoding::Utf16, &open);
         assert_eq!((found[0].line, found[0].columns.clone()), (1, 10..13));
         assert_eq!(found[0].text, "let 😀 = two;");
+    }
+
+    #[test]
+    fn popups_point_to_what_is_visible() {
+        let text = Rect::from_min_max(pos2(50.0, 0.0), pos2(200.0, 100.0));
+        let cell = |x, y| Rect::from_min_size(pos2(x, y), egui::vec2(8.0, 20.0));
+        let of = |start, end| shown_part(text, start, end).map(|r| r.min);
+        assert_eq!(
+            of(cell(60.0, 20.0), cell(90.0, 20.0)),
+            Some(pos2(60.0, 20.0))
+        );
+        // Begins left of the text.
+        assert_eq!(
+            of(cell(10.0, 20.0), cell(90.0, 20.0)),
+            Some(pos2(50.0, 20.0))
+        );
+        assert_eq!(of(cell(10.0, 20.0), cell(40.0, 20.0)), None);
+        assert_eq!(of(cell(60.0, 120.0), cell(90.0, 120.0)), None);
+        // A problem of several lines that begins above.
+        assert_eq!(
+            of(cell(60.0, -40.0), cell(10.0, 20.0)),
+            Some(pos2(60.0, 0.0))
+        );
+    }
+
+    #[test]
+    fn contradictory_edits_are_refused() {
+        let edit = |from, to| TextEdit {
+            span: span(0, from, to),
+            text: "x".into(),
+        };
+        let rope = Rope::from_str("0123456789");
+        let plain = |edits: &[TextEdit]| plain_edits(&rope, Encoding::Utf16, edits);
+        assert_eq!(
+            plain(&[edit(0, 5), edit(5, 5), edit(5, 9)]).unwrap().len(),
+            3
+        );
+        assert!(plain(&[edit(0, 9), edit(5, 10)]).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        std::fs::write(&path, "0123456789").unwrap();
+        assert!(edit_on_disk(&path, Encoding::Utf16, &[edit(0, 9), edit(5, 10)]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "0123456789");
     }
 }

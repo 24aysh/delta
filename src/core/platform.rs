@@ -112,6 +112,16 @@ pub fn slashed(path: &str) -> String {
     }
 }
 
+/// Creates a folder that nobody else can look into. On Windows, the folders of a user are private
+/// anyway.
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
 /// Renames a file or folder. On Windows this fails while somebody has it open, which virus scanners
 /// do right after it was written and programs until they have ended, so it is tried for a moment.
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {

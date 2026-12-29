@@ -1565,7 +1565,11 @@ fn is_badge(address: &str) -> bool {
 /// The first web address in running text, without the punctuation after it.
 fn find_address(text: &str) -> Option<Range<usize>> {
     const LONGEST: usize = 2_000;
+    let mut skip_to = 0;
     text.match_indices("http").find_map(|(start, _)| {
+        if start < skip_to {
+            return None;
+        }
         let tail = &text[start..];
         let scheme = ["https://", "http://"]
             .iter()
@@ -1577,7 +1581,15 @@ fn find_address(text: &str) -> Option<Range<usize>> {
         let stop = |c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`');
         let end = match tail.find(stop) {
             Some(end) => end,
-            None if start + tail.len() < text.len() => return None,
+            None if start + tail.len() < text.len() => {
+                // Too long, and so is whatever begins within it. Looking there again and again
+                // would take seconds for a long text without blanks.
+                let rest = &text[start + tail.len()..];
+                skip_to = rest
+                    .find(stop)
+                    .map_or(text.len(), |end| start + tail.len() + end);
+                return None;
+            }
             None => tail.len(),
         };
         let mut url = &tail[..end];
@@ -1882,6 +1894,7 @@ fn probe(ctx: &Context) -> Arc<Galley> {
         };
         job.append("x", 0.0, format);
     }
+    fonts::note_text(&job.text);
     ctx.fonts_mut(|f| f.layout_job(job))
 }
 
@@ -2796,6 +2809,7 @@ impl<'a, 'f> Shaper<'a, 'f> {
             }
         }
         let recolor = job.sections.len() < colors.len();
+        fonts::note_text(&job.text);
         let mut galley = self.fonts.layout_job(job);
         if recolor {
             color_glyphs(Arc::make_mut(&mut galley), &colors);
@@ -2979,6 +2993,7 @@ impl Canvas<'_> {
             };
             let format = self.metrics.format(self.look, &run, self.look.body());
             job.append(&format!("{n}."), 0.0, format);
+            fonts::note_text(&job.text);
             let galley = painter.layout_job(job);
             let offset = vec2(-size * 0.5 - galley.size().x, 0.0);
             let place = (self.origin + at + offset).round_to_pixels(painter.pixels_per_point());
@@ -4227,5 +4242,28 @@ mod tests {
         }
         let big = "ä".repeat(MAX_INPUT);
         assert!(Markdown::parse(&big).text.len() <= MAX_INPUT);
+    }
+
+    #[test]
+    fn odd_documents_do_not_freeze() {
+        let odd = [
+            "http://".repeat(150_000),
+            format!("```ini\n{}\n```", " ".repeat(1_900)),
+            format!("```scss\na {}\n```", "a:".repeat(900)),
+        ];
+        for text in odd {
+            let screen = Screen::new(true);
+            let started = Instant::now();
+            let mut md = Markdown::parse(&text);
+            screen.show(&mut md, 700.0, 0.0, Vec::new());
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "{}",
+                &text[..20]
+            );
+        }
+        // An address that is too long is no link, and what follows it still is one.
+        let long = format!("http://{} http://a.b", "x/http://".repeat(400));
+        assert_eq!(find_address(&long), Some(long.len() - 10..long.len()));
     }
 }

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use zip::ZipArchive;
 
-use super::{lang, platform};
+use super::{files, lang, platform};
 
 const MAX_FILES: usize = 50_000;
 /// Limit for everything in a package together, and so for each file too.
@@ -365,8 +365,20 @@ fn delete_later(paths: Vec<PathBuf>) {
     });
 }
 
-/// Makes a folder disappear at once.
-fn discard(dir: &Path) -> io::Result<()> {
+/// Makes a folder disappear without waiting for it.
+pub fn discard_later(dir: PathBuf) {
+    // If that fails, the older folder is found and dropped at the next start.
+    let discard = move || drop(discard(&dir));
+    if cfg!(windows) {
+        std::thread::spawn(discard);
+    } else {
+        // Nobody has to be waited for.
+        discard();
+    }
+}
+
+/// Makes a folder disappear at once. On Windows that can take a moment while programs in it run.
+pub fn discard(dir: &Path) -> io::Result<()> {
     let trash = scratch(dir.parent().unwrap_or(dir));
     platform::rename(dir, &trash)?;
     delete_later(vec![trash]);
@@ -536,6 +548,8 @@ pub struct Installed {
 pub struct Store {
     dir: PathBuf,
     installed: Vec<Installed>,
+    /// When the index was written last, as far as this window knows.
+    seen: Option<SystemTime>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -557,12 +571,18 @@ impl Store {
         let mut store = Self {
             dir: dir.to_path_buf(),
             installed: Vec::new(),
+            seen: None,
         };
         if store.reload() {
             // Without the index, starting takes a little longer.
             drop(store.save());
         }
         store
+    }
+
+    /// Whether another window of Delta has written the index since.
+    pub fn is_outdated(&self) -> bool {
+        files::modified(&self.dir.join(INDEX)) != self.seen
     }
 
     /// All extensions, sorted by name.
@@ -586,7 +606,9 @@ impl Store {
         self.reload();
         if let Some(i) = self.position(id) {
             let dir = &self.installed[i].dir;
-            discard(dir).with_context(|| format!("could not delete {}", dir.display()))?;
+            if dir.exists() {
+                discard(dir).with_context(|| format!("could not delete {}", dir.display()))?;
+            }
             self.installed.remove(i);
         }
         self.save()
@@ -611,8 +633,7 @@ impl Store {
             let old = self.installed.remove(i);
             new.enabled = old.enabled;
             if old.dir != new.dir {
-                // If that fails, the older folder is found and dropped at the next start.
-                drop(discard(&old.dir));
+                discard_later(old.dir);
             }
         }
         let key = |e: &Installed| e.manifest.name.to_lowercase();
@@ -624,6 +645,7 @@ impl Store {
     /// changed. Returns whether the index has to be written again.
     fn reload(&mut self) -> bool {
         self.installed.clear();
+        self.seen = files::modified(&self.dir.join(INDEX));
         let index = fs::read(self.dir.join(INDEX)).ok();
         let index = index.and_then(|text| serde_json::from_slice::<Index>(&text).ok());
         let mut index = index.unwrap_or_default();
@@ -675,7 +697,7 @@ impl Store {
     }
 
     /// Writes through a temporary file, so that a crash cannot truncate the index.
-    fn save(&self) -> Result<()> {
+    fn save(&mut self) -> Result<()> {
         let extensions = self.installed.iter().filter_map(|e| {
             Some(Entry {
                 folder: e.dir.file_name()?.to_str()?.to_owned(),
@@ -694,7 +716,9 @@ impl Store {
             fs::write(&temp, text)?;
             platform::rename(&temp, &self.dir.join(INDEX))
         };
-        write().context("could not save the list of extensions")
+        write().context("could not save the list of extensions")?;
+        self.seen = files::modified(&self.dir.join(INDEX));
+        Ok(())
     }
 }
 

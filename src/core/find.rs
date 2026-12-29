@@ -113,15 +113,15 @@ pub fn replacements(regex: &Regex, text: &str, which: Range<usize>, template: &s
         .collect()
 }
 
-/// All non-empty matches in `text` as char ranges.
+/// The non-empty matches in `text` as char ranges, up to [`MAX_MATCHES`].
 pub fn find_all(regex: &Regex, text: &str) -> Vec<Range<usize>> {
+    find_up_to(regex, text, MAX_MATCHES)
+}
+
+pub fn find_up_to(regex: &Regex, text: &str, most: usize) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     let (mut byte, mut chars) = (0, 0);
-    for m in regex
-        .find_iter(text)
-        .filter(|m| !m.is_empty())
-        .take(MAX_MATCHES)
-    {
+    for m in regex.find_iter(text).filter(|m| !m.is_empty()).take(most) {
         chars += text[byte..m.start()].chars().count();
         let len = m.as_str().chars().count();
         out.push(chars..chars + len);
@@ -232,5 +232,15 @@ mod tests {
             ..Default::default()
         };
         assert!(query.compile().unwrap().is_err());
+    }
+
+    #[test]
+    fn replacing_is_not_limited_to_what_is_shown() {
+        let regex = Regex::new("a").unwrap();
+        let text = "a".repeat(MAX_MATCHES + 5);
+        assert_eq!(find_all(&regex, &text).len(), MAX_MATCHES);
+        assert_eq!(find_up_to(&regex, &text, usize::MAX).len(), MAX_MATCHES + 5);
+        let all = replacements(&regex, &text, 0..usize::MAX, "b");
+        assert_eq!(all.len(), MAX_MATCHES + 5);
     }
 }

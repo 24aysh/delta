@@ -11,7 +11,7 @@ use super::draw::{self, IconButton, Input, Text, ToolbarRight};
 use super::menu::{Menu, item};
 use super::theme::Theme;
 use super::{codicon, file_icons};
-use crate::core::files::{self, Tree};
+use crate::core::files::{self, Scan, Scanned, Tree};
 use crate::core::git::FileState;
 use crate::core::platform;
 
@@ -66,6 +66,17 @@ impl Explorer {
         self.selected = None;
         self.scroll = 0.0;
         self.edit = None;
+    }
+
+    /// The folders to read again on a worker thread.
+    pub fn scan(&self) -> Option<Scan> {
+        self.tree.as_ref().map(Tree::scan)
+    }
+
+    pub fn update(&mut self, scanned: Scanned) {
+        if let Some(tree) = &mut self.tree {
+            tree.update(scanned);
+        }
     }
 
     pub fn refresh(&mut self) {

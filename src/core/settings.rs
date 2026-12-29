@@ -305,7 +305,7 @@ impl Settings {
         set!(terminal_shell, string("terminal.integrated.shell"));
         set!(
             terminal_scrollback,
-            number("terminal.integrated.scrollback", 0.0, 1_000_000.0).map(|n| n as usize)
+            number("terminal.integrated.scrollback", 0.0, MAX_SCROLLBACK).map(|n| n as usize)
         );
         set!(terminal_chords, boolean("terminal.integrated.allowChords"));
         set!(
@@ -336,6 +336,9 @@ impl Settings {
         Ok(out)
     }
 }
+
+/// Each line of history takes some kilobytes, so a million of them would fill the memory.
+const MAX_SCROLLBACK: f64 = 100_000.0;
 
 const TEMPLATE: &str = r#"// Delta settings. Changes apply as soon as you save this file.
 {
@@ -598,6 +601,8 @@ pub struct Paths {
     /// Folder with the files that shells are started with.
     pub shell: PathBuf,
     pub state: PathBuf,
+    /// Folder with copies of unsaved text.
+    pub backups: PathBuf,
 }
 
 impl Paths {
@@ -617,6 +622,7 @@ impl Paths {
             extensions: data.join("extensions"),
             shell: data.join("shell"),
             state: state.join("delta").join("state.json"),
+            backups: state.join("delta").join("backups"),
         }
     }
 
@@ -628,6 +634,7 @@ impl Paths {
             extensions: dir.join("extensions"),
             shell: dir.join("shell"),
             state: dir.join("state.json"),
+            backups: dir.join("backups"),
         }
     }
 
@@ -676,6 +683,9 @@ pub struct OpenFiles {
     pub active: Option<PathBuf>,
 }
 
+/// Folders that are remembered.
+const MAX_RECENT: usize = 15;
+
 /// Things remembered between runs that are not settings.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -707,11 +717,89 @@ impl State {
         write_with_parents(path, &serde_json::to_string_pretty(self)?)
     }
 
+    /// Takes in what other windows have saved since this one read or saved it, which was `before`.
+    /// Only what this window has changed itself wins.
+    pub fn merge(&mut self, before: &Self, saved: Self) {
+        fn value<T: PartialEq>(own: &mut T, before: &T, saved: T) {
+            if own == before {
+                *own = saved;
+            }
+        }
+        fn map<V: PartialEq + Clone>(
+            own: &mut BTreeMap<PathBuf, V>,
+            before: &BTreeMap<PathBuf, V>,
+            saved: BTreeMap<PathBuf, V>,
+        ) {
+            own.retain(|key, value| before.get(key) != Some(value) || saved.contains_key(key));
+            for (key, value) in saved {
+                let was = before.get(&key);
+                match own.get(&key) {
+                    Some(own) if Some(own) != was => {}
+                    // Removed here.
+                    None if was.is_some() => {}
+                    _ => drop(own.insert(key, value)),
+                }
+            }
+        }
+        value(
+            &mut self.last_folder,
+            &before.last_folder,
+            saved.last_folder,
+        );
+        value(
+            &mut self.sidebar_width,
+            &before.sidebar_width,
+            saved.sidebar_width,
+        );
+        value(
+            &mut self.panel_height,
+            &before.panel_height,
+            saved.panel_height,
+        );
+        map(&mut self.sessions, &before.sessions, saved.sessions);
+        map(
+            &mut self.interpreters,
+            &before.interpreters,
+            saved.interpreters,
+        );
+
+        // What was opened here comes first, then what others have opened. Folders that are still in
+        // the order from before are not among the former.
+        let (mut opened, mut rest) = (self.recent.len(), before.recent.as_slice());
+        while let Some(path) = self.recent[..opened].last()
+            && let Some(at) = rest.iter().position(|p| p == path)
+        {
+            (opened, rest) = (opened - 1, &rest[..at]);
+        }
+        let mut recent = self.recent[..opened].to_vec();
+        let is_removed = |p: &PathBuf| before.recent.contains(p) && !self.recent.contains(p);
+        for path in saved.recent {
+            if !recent.contains(&path) && !is_removed(&path) {
+                recent.push(path);
+            }
+        }
+        recent.truncate(MAX_RECENT);
+        self.recent = recent;
+        let recent = &self.recent;
+        self.sessions.retain(|p, _| recent.contains(p));
+
+        for publisher in saved.trusted_publishers {
+            if !self.trusted_publishers.contains(&publisher) {
+                self.trusted_publishers.push(publisher);
+            }
+        }
+        // Whoever has looked last knows best.
+        if saved.extensions_checked > self.extensions_checked {
+            self.extensions_checked = saved.extensions_checked;
+            self.extension_updates = saved.extension_updates;
+        }
+    }
+
     pub fn remember_folder(&mut self, folder: &Path) {
         self.last_folder = Some(folder.to_path_buf());
         self.recent.retain(|p| p != folder);
         self.recent.insert(0, folder.to_path_buf());
-        self.recent.truncate(15);
+        self.recent.truncate(MAX_RECENT);
         let recent = &self.recent;
         self.sessions.retain(|p, _| recent.contains(p));
     }
@@ -850,5 +938,43 @@ mod tests {
         assert_eq!(State::load(&path), state);
         assert_eq!(State::load(Path::new("/does/not/exist")), State::default());
         Ok(())
+    }
+
+    #[test]
+    fn windows_do_not_overwrite_what_others_remember() {
+        let mut before = State::default();
+        before.remember_folder(Path::new("/old"));
+        before.remember_folder(Path::new("/removed"));
+        let session = |file: &str| OpenFiles {
+            files: vec![file.into()],
+            active: None,
+        };
+        before.sessions.insert("/old".into(), session("a"));
+
+        let mut saved = before.clone();
+        saved.remember_folder(Path::new("/theirs"));
+        saved.sessions.insert("/theirs".into(), session("b"));
+        saved.trusted_publishers.push("them".into());
+        saved.panel_height = Some(1.0);
+
+        let mut own = before.clone();
+        own.recent.retain(|p| p != Path::new("/removed"));
+        own.remember_folder(Path::new("/mine"));
+        own.sessions.insert("/old".into(), session("c"));
+        own.trusted_publishers.push("me".into());
+        own.merge(&before, saved.clone());
+
+        let recent: Vec<_> = own.recent.iter().filter_map(|p| p.to_str()).collect();
+        assert_eq!(recent, ["/mine", "/theirs", "/old"]);
+        assert_eq!(own.last_folder.as_deref(), Some(Path::new("/mine")));
+        assert_eq!(own.sessions[Path::new("/old")], session("c"));
+        assert_eq!(own.sessions[Path::new("/theirs")], session("b"));
+        assert_eq!(own.trusted_publishers, ["me", "them"]);
+        assert_eq!(own.panel_height, Some(1.0));
+
+        // Nothing was done here, so everything is as the others left it.
+        let mut idle = before.clone();
+        idle.merge(&before, saved.clone());
+        assert_eq!(idle, saved);
     }
 }

@@ -12,9 +12,10 @@ use anyhow::Result;
 use egui::{Context, Id, Rect, Ui, ViewportCommand, pos2, vec2};
 use notify::Watcher as _;
 
+use super::backups::Backups;
 use super::commands::Cmd;
 use super::dialog::{Dialog, Then};
-use super::document::{Content, DocId, Document, Group, Reveal, Tab, View};
+use super::document::{Content, DiffView, DocId, Document, Group, Reveal, Tab, Tick, View};
 use super::editor_view::Clipboard;
 use super::explorer::Explorer;
 use super::extensions::{self, Extensions};
@@ -32,15 +33,17 @@ use super::problems::Problems;
 use super::python::{self, Python};
 use super::quick::{Found, Quick};
 use super::scm::Scm;
-use super::search_view::SearchView;
+use super::search_view::{Replaced, SearchView};
 use super::snippets::Snippets;
 use super::terminal::Look;
 use super::theme::{self, Theme};
 use super::toasts::{Severity, Toasts};
-use super::{chrome, draw, fonts, window};
+use super::{chrome, draw, fonts, terminal_view, window};
+use crate::core::backup::Backup;
 use crate::core::buffer::{Eol, Selection};
+use crate::core::diff;
 use crate::core::editing::Indent;
-use crate::core::files;
+use crate::core::files::{self, Scanned};
 use crate::core::git::{self, FileState, Status};
 use crate::core::python::Interpreter;
 use crate::core::settings::{AutoSave, OpenFiles, Paths, Settings, State};
@@ -65,7 +68,8 @@ pub enum Message {
     Fonts(fonts::SystemFonts),
     /// Installed monospace fonts, to choose the value of a setting from.
     FontFamilies(&'static str, Vec<String>),
-    Watcher(Result<notify::RecommendedWatcher>),
+    /// For the folder with this path.
+    Watcher(PathBuf, Result<notify::RecommendedWatcher>),
     FilesChanged(Vec<PathBuf>),
     SettingsWatcher(notify::RecommendedWatcher),
     SettingsChanged(Vec<PathBuf>),
@@ -78,7 +82,20 @@ pub enum Message {
         staged: bool,
         old: String,
         new: String,
+        rows: Vec<diff::Row>,
     },
+    /// Text that an earlier process could not save, with the files it is in.
+    Rescued(Vec<(String, Backup)>),
+    /// Unsaved text was copied, in these versions.
+    BackedUp(Vec<(DocId, u64)>, Result<()>),
+    /// Files that are not open were changed, with the sentence that says so.
+    Written(Result<String>),
+    /// Replacing in files is done.
+    Replaced(Replaced),
+    /// The change bars of a document.
+    Compared(DocId, Vec<diff::Change>),
+    /// What is in the folders of the explorer now.
+    Listed(Scanned),
     Index(PathBuf, Vec<String>),
     Hits(u64, FileHits),
     SearchDone(u64, Result<bool>),
@@ -245,6 +262,11 @@ pub struct App {
     pub(super) index: Vec<String>,
     pub(super) git: Option<Status>,
     pub(super) git_states: HashMap<PathBuf, FileState>,
+    /// The folders of the explorer are being read, and have to be read once more after that.
+    explorer_busy: bool,
+    explorer_again: bool,
+    index_busy: bool,
+    index_again: bool,
     git_busy: bool,
     git_again: bool,
     watcher: Option<notify::RecommendedWatcher>,
@@ -252,6 +274,11 @@ pub struct App {
     settings_watcher: Option<notify::RecommendedWatcher>,
     settings_changed: Option<Instant>,
     /// `settings.json` and `keybindings.json` as they were last read.
+    /// What the file with the state had when it was last read or written.
+    known_state: State,
+    pub(super) backups: Backups,
+    /// Old programs of the run button were deleted already.
+    pub(super) cleaned_builds: bool,
     known_settings: [String; 2],
     files_changed: Option<Instant>,
     /// Files that changed on disk since the language servers were last told.
@@ -293,7 +320,7 @@ pub struct App {
     pub(super) editor_metrics: Metrics,
     pub(super) terminal_metrics: Metrics,
     cjk_loaded: bool,
-    was_focused: bool,
+    pub(super) was_focused: bool,
     quitting: bool,
     title: String,
 
@@ -319,6 +346,7 @@ impl App {
             Err(e) => (Settings::default(), Some(e)),
         };
         let state = State::load(&launch.paths.state);
+        let known_state = state.clone();
         let (tx, rx) = channel();
         // Real values follow in the first frame, once the fonts are in place.
         let placeholder = Metrics::placeholder();
@@ -332,6 +360,7 @@ impl App {
             inertia: Inertia::default(),
             paths: launch.paths.clone(),
             state,
+            known_state,
             docs: HashMap::new(),
             groups: vec![Group::default()],
             active_group: 0,
@@ -351,11 +380,17 @@ impl App {
             index: Vec::new(),
             git: None,
             git_states: HashMap::new(),
+            explorer_busy: false,
+            explorer_again: false,
+            index_busy: false,
+            index_again: false,
             git_busy: false,
             git_again: false,
             watcher: None,
             settings_watcher: None,
             settings_changed: None,
+            backups: Backups::new(&launch.paths.backups),
+            cleaned_builds: false,
             known_settings: [settings_text.unwrap_or_default(), String::new()],
             files_changed: None,
             changed_paths: Vec::new(),
@@ -405,6 +440,7 @@ impl App {
             app.error(problem);
         }
         app.open_launch(launch);
+        app.rescue_text();
         app.watch_settings();
         app
     }
@@ -451,6 +487,24 @@ impl App {
                 ctx.request_repaint();
             }
         });
+    }
+
+    /// Keeps the change bars next to the line numbers up to date.
+    fn update_changes(&mut self) {
+        let mut due = Vec::new();
+        for doc in self.docs.values_mut() {
+            match doc.tick() {
+                Tick::Idle => {}
+                Tick::Wait(wait) => self.ctx.request_repaint_after(wait),
+                Tick::Compare(head, text) => due.push((doc.id, head, text)),
+            }
+        }
+        for (id, head, text) in due {
+            self.spawn(move || {
+                let changes = diff::changes(&head, &text.to_string());
+                Some(Message::Compared(id, changes))
+            });
+        }
     }
 
     pub(super) fn log(&mut self, source: &str, text: &str) {
@@ -513,6 +567,7 @@ impl App {
     pub(super) fn set_theme(&mut self, name: &str) {
         self.theme = Rc::new(self.load_theme(name));
         let light = !self.theme.dark;
+        self.panel.set_colors(&terminal_view::colors(&self.theme));
         for doc in self.docs.values_mut() {
             doc.highlighter.reset(&doc.buffer);
         }
@@ -735,7 +790,7 @@ impl App {
             {
                 watcher = Err(e);
             }
-            Some(Message::Watcher(watcher.map_err(Into::into)))
+            Some(Message::Watcher(root, watcher.map_err(Into::into)))
         });
     }
 
@@ -791,8 +846,26 @@ impl App {
         self.check_disk();
     }
 
-    pub(super) fn refresh_index(&self) {
+    /// Reads the folders of the explorer again. That takes a while with many of them, or on a
+    /// network drive.
+    fn refresh_explorer(&mut self) {
+        if self.explorer_busy {
+            self.explorer_again = true;
+        } else if let Some(scan) = self.explorer.scan() {
+            self.explorer_busy = true;
+            self.spawn(move || Some(Message::Listed(scan.read())));
+        }
+    }
+
+    /// Lists the files of the folder again. While a build writes files, this is wanted all the
+    /// time, so it runs only once at a time.
+    pub(super) fn refresh_index(&mut self) {
+        if self.index_busy {
+            self.index_again = true;
+            return;
+        }
         if let Some(root) = self.root.clone() {
+            self.index_busy = true;
             self.spawn(move || {
                 let files = files::index(&root);
                 Some(Message::Index(root, files))
@@ -889,17 +962,15 @@ impl App {
     pub(super) fn save_state(&mut self) {
         self.state.sidebar_width = Some(self.explorer.width);
         self.state.panel_height = Some(self.panel.height);
-        // Another window may have selected an interpreter for its folder in the meantime.
-        let folder = self.root.clone().unwrap_or_default();
-        let own = self.state.interpreters.remove(&folder);
-        self.state.interpreters = State::load(&self.paths.state).interpreters;
-        self.state.interpreters.remove(&folder);
-        self.state
-            .interpreters
-            .extend(own.map(|python| (folder, python)));
+        // Other windows may have saved something in the meantime.
+        if self.paths.state.exists() {
+            let saved = State::load(&self.paths.state);
+            self.state.merge(&self.known_state, saved);
+        }
         if let Err(e) = self.state.save(&self.paths.state) {
             self.log("error", &format!("{e:#}"));
         }
+        self.known_state = self.state.clone();
     }
 
     // ----- tabs ---------------------------------------------------------------------------------
@@ -916,6 +987,9 @@ impl App {
     pub(super) fn active_editor(&mut self) -> Option<(&mut Document, &mut View)> {
         let tab = self.groups.get_mut(self.active_group)?.active_tab_mut()?;
         let doc = self.docs.get_mut(&tab.doc()?)?;
+        // Whoever gets the view may move its cursors in the text of now. Edits that were made
+        // through another view would move them once more afterwards.
+        tab.view.cursors.sync(&doc.buffer);
         (!doc.binary).then_some((doc, &mut tab.view))
     }
 
@@ -1215,6 +1289,12 @@ impl App {
 
     /// Saves a document. Returns false if it could not be saved right away.
     pub(super) fn save_doc(&mut self, id: DocId, overwrite: bool) -> bool {
+        self.save_doc_as(id, overwrite, false)
+    }
+
+    /// `by_itself` tells that nobody has asked for it, so the lines that are being edited stay as
+    /// they are.
+    fn save_doc_as(&mut self, id: DocId, overwrite: bool, by_itself: bool) -> bool {
         let Some(doc) = self.docs.get(&id) else {
             return false;
         };
@@ -1227,11 +1307,11 @@ impl App {
             self.dialog = Some(Dialog::Overwrite(id));
             return false;
         }
-        self.write_doc(id, &path)
+        self.write_doc(id, &path, by_itself)
     }
 
-    fn write_doc(&mut self, id: DocId, path: &Path) -> bool {
-        self.clean_up(id);
+    fn write_doc(&mut self, id: DocId, path: &Path, by_itself: bool) -> bool {
+        self.clean_up(id, by_itself);
         let Some(doc) = self.docs.get_mut(&id) else {
             return false;
         };
@@ -1261,12 +1341,22 @@ impl App {
     }
 
     /// Applies the "on save" settings.
-    fn clean_up(&mut self, id: DocId) {
+    fn clean_up(&mut self, id: DocId, by_itself: bool) {
         let trim = self.settings.trim_trailing_whitespace;
         let newline = self.settings.insert_final_newline;
         let Some(doc) = self.docs.get_mut(&id) else {
             return;
         };
+        // The lines with cursors of all views.
+        let mut busy = Vec::new();
+        if by_itself {
+            let tabs = self.groups.iter_mut().flat_map(|g| &mut g.tabs);
+            for tab in tabs.filter(|t| t.doc() == Some(id)) {
+                tab.view.cursors.sync(&doc.buffer);
+                let all = tab.view.cursors.all().iter();
+                busy.extend(all.map(|s| doc.buffer.line_of(s.head)));
+            }
+        }
         // Edit through a visible view, so its cursor moves along.
         let view = self
             .groups
@@ -1276,7 +1366,8 @@ impl App {
             .map(|t| &mut t.view.cursors);
         let Some(cursors) = view else { return };
         if trim {
-            let edits = super::run::trailing_whitespace(&doc.buffer);
+            let mut edits = super::run::trailing_whitespace(&doc.buffer);
+            edits.retain(|e| !busy.contains(&doc.buffer.line_of(e.range.start)));
             cursors.apply_edits(&mut doc.buffer, &edits);
         }
         let end = doc.buffer.len_chars();
@@ -1316,7 +1407,7 @@ impl App {
             self.pending_save = None;
             return;
         };
-        if self.write_doc(id, &path) {
+        if self.write_doc(id, &path, false) {
             if let Some(doc) = self.docs.get_mut(&id) {
                 doc.set_path(path.clone());
             }
@@ -1386,6 +1477,10 @@ impl App {
 
     fn auto_save(&mut self, lost_focus: bool) {
         let delay = Duration::from_millis(self.settings.auto_save_delay_ms);
+        for doc in self.docs.values_mut().filter(|d| d.is_dirty()) {
+            // The first edit is only noted later in this frame.
+            doc.edited_at.get_or_insert_with(Instant::now);
+        }
         let due: Vec<DocId> = match self.settings.auto_save {
             AutoSave::Off => return,
             AutoSave::OnFocusChange if !lost_focus => return,
@@ -1393,6 +1488,8 @@ impl App {
                 .docs
                 .values()
                 .filter(|d| d.path.is_some() && !d.deleted && d.is_dirty())
+                // If that did not work, or the user did not want it, the next change is soon enough.
+                .filter(|d| d.auto_saved != Some(d.buffer.version()))
                 .filter(|d| {
                     let waited = d.edited_at.map_or(delay, |t| t.elapsed());
                     if waited < delay && !lost_focus {
@@ -1405,7 +1502,10 @@ impl App {
         };
         if self.dialog.is_none() {
             for id in due {
-                self.save_doc(id, false);
+                self.save_doc_as(id, false, true);
+                if let Some(doc) = self.docs.get_mut(&id) {
+                    doc.auto_saved = Some(doc.buffer.version());
+                }
             }
         }
     }
@@ -1473,8 +1573,10 @@ impl App {
                 Message::Extension(event) => self.extension_event(*event),
                 Message::Preview(tab, text) => self.preview_ready(tab, (*text).into()),
                 Message::FontFamilies(key, names) => self.pick_font(key, names),
-                Message::Watcher(Ok(watcher)) => self.watcher = Some(watcher),
-                Message::Watcher(Err(e)) => {
+                // Another folder was opened before this one was watched.
+                Message::Watcher(root, _) if self.root.as_ref() != Some(&root) => {}
+                Message::Watcher(_, Ok(watcher)) => self.watcher = Some(watcher),
+                Message::Watcher(_, Err(e)) => {
                     self.log(
                         "watcher",
                         &format!("File changes will not be noticed: {e:#}"),
@@ -1523,8 +1625,35 @@ impl App {
                     staged,
                     old,
                     new,
-                } => self.show_diff(path, staged, &old, &new),
+                    rows,
+                } => self.show_diff(DiffView::new(path, staged, &old, &new, rows)),
+                Message::Rescued(found) => self.rescued(found),
+                Message::BackedUp(done, result) => self.backed_up(done, result),
+                Message::Replaced(done) => self.replaced(done),
+                Message::Written(result) => {
+                    match result {
+                        Ok(text) => self.note(text),
+                        Err(e) => self.error(format!("Not all files were changed: {e:#}")),
+                    }
+                    self.refresh_git();
+                }
+                Message::Compared(id, changes) => {
+                    if let Some(doc) = self.docs.get_mut(&id) {
+                        doc.compared(changes);
+                    }
+                }
+                Message::Listed(scanned) => {
+                    self.explorer_busy = false;
+                    self.explorer.update(scanned);
+                    if std::mem::take(&mut self.explorer_again) {
+                        self.refresh_explorer();
+                    }
+                }
                 Message::Index(root, files) => {
+                    self.index_busy = false;
+                    if std::mem::take(&mut self.index_again) {
+                        self.refresh_index();
+                    }
                     if self.root.as_ref() == Some(&root) {
                         self.index = files;
                     }
@@ -1602,7 +1731,7 @@ impl App {
                     let changed = std::mem::take(&mut self.changed_paths);
                     self.languages.files_changed(&changed);
                     self.check_disk();
-                    self.explorer.refresh();
+                    self.refresh_explorer();
                     self.refresh_index();
                     self.refresh_git();
                 }
@@ -1711,6 +1840,8 @@ impl App {
             self.ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             if self.dialog.is_none() {
                 self.leave(Then::Quit);
+            } else {
+                self.notify("There are unsaved changes. Answer the open question before closing.");
             }
         }
     }
@@ -1731,6 +1862,7 @@ impl App {
         let lost_focus = self.was_focused && !focused;
         if focused && !self.was_focused {
             self.check_disk();
+            self.check_extensions();
         }
         self.was_focused = focused;
         self.auto_save(lost_focus);
@@ -1739,11 +1871,8 @@ impl App {
         self.update_extensions();
         self.take_menu_keys();
         self.handle_shortcuts();
-        for doc in self.docs.values_mut() {
-            if let Some(wait) = doc.tick() {
-                self.ctx.request_repaint_after(wait);
-            }
-        }
+        self.update_changes();
+        self.update_backups();
 
         self.update_interpreter();
         self.update_servers();
@@ -1760,24 +1889,9 @@ impl App {
         }
         self.settle_focus();
         self.update_title();
-        if !self.cjk_loaded && self.wants_cjk() {
+        if !self.cjk_loaded && fonts::needs_cjk() {
             self.load_fonts(true);
         }
-    }
-
-    /// Whether an open document contains CJK text, for which a large font has to be loaded.
-    fn wants_cjk(&self) -> bool {
-        let Some(doc) = self.active_doc() else {
-            return false;
-        };
-        let is_cjk = |c: char| matches!(c, '\u{2E80}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7AF}' | '\u{FF00}'..='\u{FFEF}');
-        doc.buffer.version() % 16 == 0
-            && doc
-                .buffer
-                .rope()
-                .chunks()
-                .take(16)
-                .any(|c| c.chars().any(is_cjk))
     }
 
     fn layout(&mut self, ui: &mut Ui) {
@@ -1955,6 +2069,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.remember_session();
         self.save_state();
+        self.close_backups();
     }
 }
 
@@ -2274,5 +2389,170 @@ mod tests {
         let tab = window.app.groups[1].tabs[0].id;
         window.app.close_tabs(vec![tab]);
         assert!(!window.app.docs.contains_key(&doc));
+    }
+
+    #[test]
+    fn jumps_after_edits_in_another_group_land_on_the_line() {
+        let mut window = Window::new(b"{}");
+        let a = window.path("a.txt");
+        window.app.open_path(&a, false);
+        window.app.run(Cmd::SplitEditor);
+        window.frame();
+        // Typed in the second group, while the first one still has its cursor from before.
+        window.type_into("a.txt");
+        let (doc, view) = window.app.active_editor().unwrap();
+        view.cursors
+            .apply_edits(&mut doc.buffer, &[Edit::new(0..0, "a\nb\n")]);
+        window.app.active_group = 0;
+        window.app.goto(4, 1);
+        window.frame();
+        let (doc, view) = window.app.active_editor().unwrap();
+        assert_eq!(doc.buffer.line_of(view.cursors.primary().head), 3);
+    }
+
+    #[test]
+    fn auto_save_does_not_ask_twice_and_leaves_the_line_alone() {
+        let settings = br#"{"files.autoSave": "afterDelay", "files.trimTrailingWhitespace": true}"#;
+        let mut window = Window::new(settings);
+        window.app.settings.auto_save_delay_ms = 0;
+        window.type_into("a.txt");
+        let (doc, view) = window.app.active_editor().unwrap();
+        let end = doc.buffer.line_end(1);
+        view.cursors.set(Selection::caret(0));
+        view.cursors
+            .apply_edits(&mut doc.buffer, &[Edit::new(end..end, " ")]);
+        window.frame();
+        window.frame();
+        let saved = || std::fs::read_to_string(window.path("a.txt")).unwrap();
+        // The cursor is in the first line, which keeps its blank.
+        assert_eq!(saved(), "new one\ntwo\nthree\n");
+        let (doc, view) = window.app.active_editor().unwrap();
+        view.cursors.set(Selection::caret(3));
+        view.cursors
+            .apply_edits(&mut doc.buffer, &[Edit::new(4..7, "")]);
+        window.frame();
+        let text = std::fs::read_to_string(window.path("a.txt")).unwrap();
+        assert_eq!(text, "new \ntwo\nthree\n");
+
+        window.change_on_disk("a.txt");
+        window.type_into("a.txt");
+        window.frame();
+        assert!(matches!(window.app.dialog, Some(Dialog::Overwrite(_))));
+        window.app.dialog = None;
+        for _ in 0..3 {
+            window.frame();
+            assert!(window.app.dialog.is_none());
+        }
+        let text = std::fs::read_to_string(window.path("a.txt")).unwrap();
+        assert_eq!(text, "theirs\n");
+        window.type_into("a.txt");
+        window.frame();
+        assert!(window.app.dialog.is_some());
+    }
+
+    /// Draws frames until something is so, as worker threads take a moment.
+    fn wait_for(window: &mut Window, what: impl Fn(&Window) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !what(window) {
+            assert!(Instant::now() < deadline, "that never happened");
+            std::thread::sleep(Duration::from_millis(10));
+            window.frame();
+        }
+    }
+
+    #[test]
+    fn unsaved_text_survives_a_crash() {
+        let mut window = Window::new(b"{}");
+        window.type_into("a.txt");
+        window.app.new_untitled();
+        let (doc, view) = window.app.active_editor().unwrap();
+        view.cursors
+            .apply_edits(&mut doc.buffer, &[Edit::new(0..0, "never saved")]);
+        window.frame();
+        let folder = window.path("backups");
+        let copies = |folder: &Path| {
+            let folders = std::fs::read_dir(folder).into_iter().flatten().flatten();
+            let files = folders.flat_map(|f| std::fs::read_dir(f.path()).into_iter().flatten());
+            let names = files.flatten().map(|f| f.file_name());
+            names
+                .filter(|n| n.to_string_lossy().ends_with(".json"))
+                .count()
+        };
+        wait_for(&mut window, |_| copies(&folder) == 2);
+
+        // Without the end of the window, this is what a crash looks like.
+        let Window { app, dir } = window;
+        drop(app);
+        let launch = |dir: &tempfile::TempDir| Launch {
+            folder: None,
+            files: Vec::new(),
+            fresh: false,
+            paths: Paths::inside(dir.path()),
+        };
+        let mut window = Window {
+            app: App::new(&Context::default(), launch(&dir)),
+            dir,
+        };
+        wait_for(&mut window, |w| w.app.docs.len() == 2);
+        let mut texts: Vec<String> = window
+            .app
+            .docs
+            .values()
+            .map(|d| d.buffer.rope().to_string())
+            .collect();
+        texts.sort();
+        assert_eq!(texts, ["never saved", "new one\ntwo\nthree\n"]);
+        assert!(window.app.docs.values().all(Document::is_dirty));
+
+        // Saving takes the copy away, and so does closing the window.
+        let a = window.path("a.txt");
+        window.app.open_path(&a, false);
+        window.app.run(Cmd::Save);
+        wait_for(&mut window, |_| copies(&folder) == 1);
+        window.app.close_backups();
+        assert_eq!(copies(&folder), 0);
+    }
+
+    #[test]
+    fn quick_clipboard_keys_in_the_terminal() {
+        let mut window = Window::new(b"{}");
+        window.app.new_terminal(false, None);
+        window.frame();
+        window.frame();
+        // The keys are over by the end of the frame, so only their events tell what was pressed.
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let events = vec![
+            key(egui::Key::ControlLeft, true),
+            key(egui::Key::ShiftLeft, true),
+            egui::Event::Copy,
+            key(egui::Key::ShiftLeft, false),
+            key(egui::Key::ControlLeft, false),
+        ];
+        let id = window.app.panel.active_terminal().unwrap();
+        let terminal = window.app.panel.find(id).unwrap();
+        terminal.submit("echo one");
+        let shows = |window: &Window, what: &str| {
+            let id = window.app.panel.active_terminal().unwrap();
+            let terminal = window.app.panel.get(id).unwrap();
+            let term = terminal.term.lock();
+            let screen: String = term.grid().display_iter().map(|c| c.c).collect();
+            screen.contains(what)
+        };
+        wait_for(&mut window, |w| shows(w, "one"));
+        let input = RawInput {
+            events,
+            ..Default::default()
+        };
+        let ctx = window.app.ctx.clone();
+        drop(ctx.run_ui(input, |ui| window.app.frame(ui)));
+        std::thread::sleep(Duration::from_millis(200));
+        window.frame();
+        assert!(!shows(&window, "^C"));
     }
 }

@@ -1,5 +1,6 @@
 //! Editor domain logic. Nothing in here depends on egui, so all of it is unit-testable.
 
+pub mod backup;
 pub mod buffer;
 pub mod diff;
 pub mod editing;

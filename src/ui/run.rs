@@ -61,6 +61,21 @@ fn build_dir() -> PathBuf {
     cache.join("delta").join("run")
 }
 
+/// Deletes what was not run for a while. Every file that is run leaves a program there.
+fn clean_build_dir(dir: &Path) {
+    const KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+    for item in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let is_old = item.metadata().is_ok_and(|meta| {
+            let age = meta.modified().ok().and_then(|at| at.elapsed().ok());
+            meta.is_file() && age.is_some_and(|age| age > KEPT)
+        });
+        if is_old {
+            // One that is running stays until the next time.
+            drop(std::fs::remove_file(item.path()));
+        }
+    }
+}
+
 /// The keys of a command as `keybindings.json` writes them.
 fn keymap_code(keymap: &Keymap, cmd: Cmd) -> String {
     keymap
@@ -98,6 +113,7 @@ impl App {
         let mut swallow_text = false;
         let mut escaped = false;
         let mut pasted = self.pasted;
+        let mut unheard = false;
         self.ctx.input_mut(|input| {
             // Cut comes without modifiers. Quick presses are over by the end of the frame.
             let has = |keys: [Key; 2]| {
@@ -113,6 +129,12 @@ impl App {
                     event,
                     Event::Key { key: Key::V, pressed: false, modifiers, .. }
                         if modifiers.ctrl && modifiers.shift && !pasted && chord.is_none()
+                );
+                // Programs in the terminal use Ctrl+V as well, to paste pictures for example.
+                unheard |= matches!(
+                    event,
+                    Event::Key { key: Key::V, pressed: false, .. }
+                        if ctrl && !shift && !pasted && chord.is_none()
                 );
                 match event {
                     Event::Paste(_) => pasted = true,
@@ -179,6 +201,13 @@ impl App {
             });
         });
         (self.chord, self.pasted) = (chord, pasted);
+        if unheard
+            && in_terminal
+            && !cfg!(windows)
+            && let Some(terminal) = self.panel.terminal()
+        {
+            terminal.input(vec![0x16]);
+        }
         if let Some((first, second)) = unknown {
             let (first, second) = (first.label(), second.label());
             self.note(format!(
@@ -928,6 +957,12 @@ impl App {
         if let Err(e) = std::fs::create_dir_all(&build_dir) {
             return self.error(format!("could not create {}: {e}", build_dir.display()));
         }
+        if !std::mem::replace(&mut self.cleaned_builds, true) {
+            self.spawn(move || {
+                clean_build_dir(&build_dir);
+                None
+            });
+        }
         let (focus, want_focus) = (self.focus, self.want_focus);
         match free {
             Some(id) => self.panel.activate(id),
@@ -1321,5 +1356,19 @@ mod tests {
         assert_eq!(edits.len(), 2);
         buffer.apply(&edits, &[], &[], crate::core::buffer::EditKind::Other);
         assert_eq!(buffer.rope().to_string(), "a\nb\n\n");
+    }
+
+    #[test]
+    fn old_programs_are_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let [old, new] = ["old", "new"].map(|name| dir.path().join(name));
+        std::fs::write(&old, "").unwrap();
+        std::fs::write(&new, "").unwrap();
+        std::fs::create_dir(dir.path().join("folder")).unwrap();
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+        let file = std::fs::File::options().write(true).open(&old).unwrap();
+        file.set_modified(long_ago).unwrap();
+        clean_build_dir(dir.path());
+        assert!(!old.exists() && new.exists() && dir.path().join("folder").exists());
     }
 }

@@ -3,6 +3,7 @@
 mod activity_icons;
 mod app;
 mod assist;
+mod backups;
 mod chrome;
 mod codicon;
 mod commands;

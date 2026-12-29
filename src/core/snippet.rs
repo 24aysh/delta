@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
@@ -208,6 +209,9 @@ fn uncapitalize(word: &str) -> String {
 
 struct Parser<'a> {
     rest: &'a str,
+    /// How many bytes may still be read. What is not finished, like `${1:${2:`, is read again as
+    /// text, which would take twice as long with every one more of them.
+    budget: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -224,6 +228,7 @@ impl<'a> Parser<'a> {
     fn next(&mut self) -> Option<char> {
         let c = self.rest.chars().next()?;
         self.rest = &self.rest[c.len_utf8()..];
+        self.budget = self.budget.saturating_sub(c.len_utf8());
         Some(c)
     }
 
@@ -252,7 +257,7 @@ impl<'a> Parser<'a> {
                         _ => text.push('\\'),
                     }
                 }
-                '$' if depth < MAX_DEPTH => {
+                '$' if depth < MAX_DEPTH && self.budget > 0 => {
                     let before = self.rest;
                     match self.dollar(depth) {
                         Some(node) => {
@@ -392,6 +397,8 @@ impl<'a> Parser<'a> {
         if !self.eat("}") {
             return None;
         }
+        // Preparing the expression is what takes the time.
+        self.budget = self.budget.saturating_sub(1_000);
         let mut builder = regex::RegexBuilder::new(&pattern);
         builder
             .case_insensitive(flags.contains('i'))
@@ -515,7 +522,9 @@ struct Writer<'a> {
     stops: Vec<(u32, Stop)>,
     derived: Vec<(u32, Range<usize>, Transform)>,
     /// Contents of the stops, for the ones that have no contents of their own.
-    defaults: Vec<(u32, Vec<Node>)>,
+    defaults: Rc<[(u32, Rc<[Node]>)]>,
+    /// How much more may be written: stops that show each other can double the text every time.
+    budget: usize,
 }
 
 impl Writer<'_> {
@@ -554,7 +563,7 @@ impl Writer<'_> {
     }
 
     /// Plain text of some nodes, as if they were inserted.
-    fn plain(&self, nodes: &[Node], depth: usize) -> String {
+    fn plain(&mut self, nodes: &[Node], depth: usize) -> String {
         let mut inner = Writer {
             around: &Surroundings {
                 indent: "",
@@ -566,17 +575,17 @@ impl Writer<'_> {
             leading: false,
             stops: Vec::new(),
             derived: Vec::new(),
-            defaults: self.defaults.clone(),
+            defaults: Rc::clone(&self.defaults),
+            budget: self.budget,
         };
         inner.write(nodes, depth + 1);
+        self.budget = inner.budget;
         inner.text
     }
 
-    fn default_of(&self, index: u32) -> Option<Vec<Node>> {
-        self.defaults
-            .iter()
-            .find(|(i, _)| *i == index)
-            .map(|(_, nodes)| nodes.clone())
+    fn default_of(&self, index: u32) -> Rc<[Node]> {
+        let found = self.defaults.iter().find(|(i, _)| *i == index);
+        found.map_or_else(|| Rc::from([]), |(_, nodes)| Rc::clone(nodes))
     }
 
     fn write(&mut self, nodes: &[Node], depth: usize) {
@@ -584,6 +593,14 @@ impl Writer<'_> {
             return;
         }
         for node in nodes {
+            let size = match node {
+                Node::Text(text) => 1 + text.len(),
+                _ => 1,
+            };
+            let Some(left) = self.budget.checked_sub(size) else {
+                return;
+            };
+            self.budget = left;
             match node {
                 Node::Text(text) => self.push(text),
                 Node::Stop {
@@ -592,7 +609,7 @@ impl Writer<'_> {
                     ..
                 } => {
                     let start = self.len;
-                    let source = self.default_of(*index).unwrap_or_default();
+                    let source = self.default_of(*index);
                     let value = transform.apply(&self.plain(&source, depth));
                     self.push(&value);
                     self.derived
@@ -609,7 +626,7 @@ impl Writer<'_> {
                     self.stop(*index);
                     if children.is_empty() {
                         // Mirrors show what the stop with the default text shows.
-                        let source = self.default_of(*index).unwrap_or_default();
+                        let source = self.default_of(*index);
                         let value = self.plain(&source, depth);
                         self.push(&value);
                     } else {
@@ -651,7 +668,7 @@ impl Writer<'_> {
     }
 }
 
-fn collect_defaults(nodes: &[Node], out: &mut Vec<(u32, Vec<Node>)>) {
+fn collect_defaults(nodes: &[Node], out: &mut Vec<(u32, Rc<[Node]>)>) {
     for node in nodes {
         match node {
             Node::Stop {
@@ -660,7 +677,7 @@ fn collect_defaults(nodes: &[Node], out: &mut Vec<(u32, Vec<Node>)>) {
                 if !out.iter().any(|(i, _)| i == index) {
                     // A stop inside itself would never end.
                     let children = without_stop(children, *index);
-                    out.push((*index, children));
+                    out.push((*index, children.into()));
                 }
                 collect_defaults(children, out);
             }
@@ -693,7 +710,11 @@ pub fn escape(text: &str) -> String {
 /// Turns a snippet body into text.
 pub fn expand(body: &str, around: &Surroundings<'_>) -> Expansion {
     let body = body.replace("\r\n", "\n");
-    let nodes = Parser { rest: &body }.nodes(false, 0);
+    let mut parser = Parser {
+        rest: &body,
+        budget: 20_000 + 4 * body.len(),
+    };
+    let nodes = parser.nodes(false, 0);
     let mut defaults = Vec::new();
     collect_defaults(&nodes, &mut defaults);
     let mut writer = Writer {
@@ -703,7 +724,8 @@ pub fn expand(body: &str, around: &Surroundings<'_>) -> Expansion {
         leading: false,
         stops: Vec::new(),
         derived: Vec::new(),
-        defaults,
+        defaults: defaults.into(),
+        budget: 100_000 + 2 * body.len(),
     };
     writer.write(&nodes, 0);
     let end = writer.len;
@@ -1175,5 +1197,29 @@ mod tests {
         );
         assert!(parse_file("{ nope", None).is_err());
         assert!(parse_file("", None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn small_snippets_cannot_take_long() {
+        let around = Surroundings {
+            indent: "",
+            unit: "    ",
+            variable: &|_| None,
+        };
+        let start = std::time::Instant::now();
+        // Stops that show the next one twice, and stops that never end.
+        let doubling: String = (1..40)
+            .map(|i| format!("${{{i}:${}${}}}", i + 1, i + 1))
+            .collect();
+        let transforms = "${1/(a|b)*/x/".repeat(500);
+        for body in [
+            doubling,
+            "${1:".repeat(2_000),
+            "${a:$1".repeat(2_000),
+            transforms,
+        ] {
+            assert!(expand(&body, &around).text.len() < 1_000_000);
+        }
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 }

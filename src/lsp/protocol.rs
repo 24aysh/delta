@@ -12,6 +12,8 @@ use serde_json::Value;
 const MAX_COMPLETIONS: usize = 5000;
 /// Limit for all other lists.
 const MAX_RESULTS: usize = 20_000;
+/// More problems in one file help nobody.
+const MAX_DIAGNOSTICS: usize = 1_000;
 /// Longest text beside a completion, in chars.
 const MAX_DETAIL: usize = 200;
 
@@ -757,11 +759,18 @@ pub(super) fn diagnostics(value: Option<Value>) -> Vec<Diagnostic> {
             raw,
         })
     };
-    list(value)
+    let mut found: Vec<Diagnostic> = list(value)
         .into_iter()
         .filter_map(read)
         .take(MAX_RESULTS)
-        .collect()
+        .collect();
+    // Already here, on the thread of the server: only getting rid of thousands of them would hold
+    // up the window. The most important ones stay.
+    if found.len() > MAX_DIAGNOSTICS {
+        found.sort_by_key(|d| d.severity);
+        found.truncate(MAX_DIAGNOSTICS);
+    }
+    found
 }
 
 /// Reads code actions; `resolve` says whether the server fills in missing edits later.

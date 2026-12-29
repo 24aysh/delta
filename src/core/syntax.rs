@@ -366,6 +366,29 @@ impl Highlighter {
     }
 }
 
+/// Whether a line would stall the parser. For some grammars, the time grows with the third power of
+/// the length if there are hundreds of blanks, for example. So the start of a long line is tried
+/// first, and then always twice as much of it.
+fn is_slow(text: &str, state: &ParseState, set: &SyntaxSet) -> bool {
+    const HARMLESS: usize = 125;
+    // Usually a tenth of a millisecond is enough.
+    const PATIENCE: Duration = Duration::from_millis(8);
+    let takes_long = |part: &str| {
+        let started = Instant::now();
+        // Errors come up again when the line is parsed.
+        drop(state.clone().parse_line(part, set));
+        started.elapsed() > PATIENCE
+    };
+    let lengths = std::iter::successors(Some(HARMLESS), |length| Some(2 * length));
+    lengths
+        .take_while(|length| 2 * length < text.len())
+        .any(|length| {
+            let part = &text[..text.floor_char_boundary(length)];
+            // The first time, the expressions of the grammar are compiled as well.
+            takes_long(part) && takes_long(part)
+        })
+}
+
 fn parse_line(
     text: &str,
     state: &mut State,
@@ -374,7 +397,7 @@ fn parse_line(
     theme: &TokenTheme,
     guess_names: bool,
 ) -> Box<[Span]> {
-    if text.len() > MAX_LINE {
+    if text.len() > MAX_LINE || is_slow(text, &state.parse, set) {
         return Box::default();
     }
     let Ok(ops) = state.parse.parse_line(text, set) else {
@@ -599,5 +622,29 @@ mod tests {
         assert!(h.advance(&buffer, &theme, 500, Duration::ZERO));
         while h.advance(&buffer, &theme, 500, Duration::from_micros(200)) {}
         assert!(!h.spans(499).is_empty());
+    }
+
+    #[test]
+    fn odd_lines_do_not_stall() {
+        let odd = [
+            ("ini", format!("{}x", " ".repeat(3_500))),
+            ("csharp", format!("a{}x", " ".repeat(3_500))),
+            ("scss", format!("a {}", "a:".repeat(1_700))),
+            ("less", "a(".repeat(1_700)),
+        ];
+        for (id, line) in odd {
+            let buffer = Buffer::from_text(&line);
+            let lang = lang::by_id(id);
+            let mut highlighter = Highlighter::new(lang, &buffer);
+            let started = Instant::now();
+            highlighter.advance(&buffer, &theme(), 1, Duration::from_secs(1));
+            assert!(started.elapsed() < Duration::from_secs(1), "{id}");
+        }
+        // Long lines that are not odd keep their colors.
+        let line = "let a = \"text\"; ".repeat(200);
+        let buffer = Buffer::from_text(&line);
+        let mut highlighter = Highlighter::new(lang::by_id("rust"), &buffer);
+        highlighter.advance(&buffer, &theme(), 1, Duration::from_secs(1));
+        assert!(highlighter.spans(0).len() > 400);
     }
 }

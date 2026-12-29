@@ -12,8 +12,8 @@ use alacritty_terminal::term::{TermMode, viewport_to_point};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use egui::emath::GuiRounding as _;
 use egui::{
-    Color32, CursorIcon, Event, EventFilter, Id, Key, Painter, PointerButton, Pos2, Rect, Sense,
-    Stroke, Ui, WidgetInfo, WidgetType, pos2, vec2,
+    Color32, CursorIcon, Event, EventFilter, Id, Key, Modifiers, Painter, PointerButton, Pos2,
+    Rect, Sense, Stroke, Ui, WidgetInfo, WidgetType, pos2, vec2,
 };
 
 use super::draw::{self, Scrollbar};
@@ -92,7 +92,18 @@ const ALL_KEYS: EventFilter = EventFilter {
 };
 
 fn keyboard(ui: &Ui, terminal: &Terminal, mode: TermMode) {
-    let mods = ui.input(|i| i.modifiers);
+    // The clipboard keys come without modifiers, and a quick press is over by the end of the frame.
+    let mods = ui.input(|i| {
+        let has = |keys: [Key; 2]| {
+            let mut events = i.events.iter();
+            events.any(|e| matches!(e, Event::Key { key, .. } if keys.contains(key)))
+        };
+        Modifiers {
+            shift: i.modifiers.shift || has([Key::ShiftLeft, Key::ShiftRight]),
+            ctrl: i.modifiers.ctrl || has([Key::ControlLeft, Key::ControlRight]),
+            ..i.modifiers
+        }
+    });
     for event in ui.input(|i| i.filtered_events(&ALL_KEYS)) {
         match event {
             Event::Text(text) | Event::Ime(egui::ImeEvent::Commit(text)) => {
@@ -370,6 +381,19 @@ struct Palette<'a> {
 
 fn from_rgb(c: Rgb) -> Color32 {
     Color32::from_rgb(c.r, c.g, c.b)
+}
+
+/// The colors that programs in the terminal can ask for.
+pub fn colors(theme: &Theme) -> super::terminal::Colors {
+    let palette = (0..=255).map(|index| indexed(theme, index));
+    palette
+        .chain([theme.terminal_fg, theme.panel_bg, theme.terminal_cursor])
+        .map(|c| Rgb {
+            r: c.r(),
+            g: c.g(),
+            b: c.b(),
+        })
+        .collect()
 }
 
 /// Color for one of the 256 palette entries.

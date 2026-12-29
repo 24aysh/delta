@@ -636,6 +636,7 @@ pub fn show(ui: &Ui, suggest: &mut Suggest, place: &Place<'_>) -> bool {
                     let area = Rect::from_min_max(pos2(row.left() + 26.0, row.top()), row.max);
                     let area = area.with_max_x(area.right() - 12.0);
                     draw::truncate(&mut job, area.width());
+                    fonts::note_text(&job.text);
                     let galley = ui.painter().layout_job(job);
                     let used =
                         draw::paint_galley(ui.painter(), area, Align2::LEFT_CENTER, galley, fg);

@@ -1,9 +1,8 @@
 //! The bottom panel with the integrated terminals and the output log.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use alacritty_terminal::event::Event;
-use alacritty_terminal::vte::ansi::Rgb;
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, WidgetType, pos2, vec2};
 
 use super::app::{Action, App, Focus, Message};
@@ -13,7 +12,7 @@ use super::draw::{self, IconButton, Text, ToolbarRight};
 use super::grid::{Line, Style};
 use super::menu::{Menu, item};
 use super::quick::Quick;
-use super::terminal::{Look, Terminal, window_size};
+use super::terminal::{Colors, Look, Terminal};
 use super::terminal_view::{self, TerminalCx, TerminalEvent};
 use crate::core::prompt;
 use crate::core::python::Activation;
@@ -46,6 +45,8 @@ pub struct Panel {
     output_scroll: f32,
     /// Lines in the log when it was last drawn; new lines scroll it to the end.
     output_seen: usize,
+    /// The shell that was last reported as not installed.
+    missing: Option<String>,
 }
 
 impl Panel {
@@ -59,6 +60,7 @@ impl Panel {
             active: 0,
             output_scroll: 0.0,
             output_seen: 0,
+            missing: None,
         }
     }
 
@@ -137,6 +139,13 @@ impl Panel {
         }
     }
 
+    /// Tells the terminals the colors of a new theme.
+    pub fn set_colors(&mut self, colors: &Colors) {
+        for terminal in self.all() {
+            terminal.set_colors(Arc::clone(colors));
+        }
+    }
+
     pub fn find(&mut self, id: u64) -> Option<&mut Terminal> {
         self.all().find(|t| t.id == id)
     }
@@ -174,7 +183,11 @@ impl App {
                 shell.program.display()
             );
             self.log("terminal", &text);
-            self.notify(text);
+            // Once is enough, not with each terminal.
+            if self.panel.missing.as_deref() != Some(wanted) {
+                self.panel.missing = Some(wanted.to_owned());
+                self.notify(text);
+            }
         }
         let id = self.new_id();
         let cwd = cwd.or_else(|| self.root.clone());
@@ -195,6 +208,7 @@ impl App {
             cwd.as_deref(),
             variables,
             Look::of(&self.settings),
+            terminal_view::colors(&self.theme),
         );
         let mut terminal = match spawned {
             Ok(terminal) => terminal,
@@ -325,46 +339,27 @@ impl App {
     /// Handles what the shells reported since the last frame.
     pub(super) fn poll_terminals(&mut self) {
         let ctx = self.ctx.clone();
-        let theme = self.theme.clone();
-        let cell = (self.terminal_metrics.width, self.terminal_metrics.height);
         let mut exited = Vec::new();
+        let mut copied = None;
+        // Only what the user works with may use the clipboard.
+        let in_use =
+            self.focus == Focus::Terminal && self.panel.shows_terminal() && self.was_focused;
+        let in_use = self.panel.terminal().filter(|_| in_use).map(|t| t.id);
         for terminal in self.panel.all() {
-            while let Ok(event) = terminal.events.try_recv() {
-                match event {
-                    Event::PtyWrite(text) => terminal.write(text.into_bytes()),
-                    Event::Title(title) => terminal.title = Some(title),
-                    Event::ResetTitle => terminal.title = None,
-                    Event::ClipboardStore(_, text) => ctx.copy_text(text),
-                    Event::ColorRequest(index, format) => {
-                        let color = match index {
-                            0..=255 => terminal_view::indexed(&theme, index as u8),
-                            256 => theme.terminal_fg,
-                            257 => theme.panel_bg,
-                            _ => theme.terminal_cursor,
-                        };
-                        let rgb = Rgb {
-                            r: color.r(),
-                            g: color.g(),
-                            b: color.b(),
-                        };
-                        terminal.write(format(rgb).into_bytes());
-                    }
-                    Event::TextAreaSizeRequest(format) => {
-                        let size = window_size(terminal.size(), cell);
-                        terminal.write(format(size).into_bytes());
-                    }
-                    Event::ChildExit(status) => {
-                        exited.push((terminal.id, terminal.name.clone(), status.code()));
-                    }
-                    // Reading the clipboard from a program is not allowed.
-                    Event::ClipboardLoad(..)
-                    | Event::MouseCursorDirty
-                    | Event::CursorBlinkingChange
-                    | Event::Wakeup
-                    | Event::Bell
-                    | Event::Exit => {}
-                }
+            let news = terminal.news();
+            if let Some(title) = news.title {
+                terminal.title = title;
             }
+            if in_use == Some(terminal.id) {
+                copied = news.copied.or(copied);
+            }
+            if let Some(code) = news.exit {
+                exited.push((terminal.id, terminal.name.clone(), code));
+            }
+        }
+        if let Some(text) = copied.filter(|text| !text.is_empty()) {
+            ctx.copy_text(text);
+            self.note("A program in the terminal has copied text to the clipboard.");
         }
         let mut wait = None;
         for terminal in self.panel.all() {

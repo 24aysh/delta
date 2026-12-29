@@ -4,9 +4,8 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::Term;
@@ -17,33 +16,125 @@ use alacritty_terminal::index::{Column, Point};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::tty::{self, Options};
-use alacritty_terminal::vte::ansi::{self, CursorShape};
+use alacritty_terminal::vte::ansi::{self, CursorShape, Rgb};
 use anyhow::{Context as _, Result};
 use egui::{Key, Modifiers, PointerButton};
 
 use crate::core::settings::{CursorStyle, Settings};
 use crate::core::shell::{Dialect, Shell};
 
-/// Forwards events from the terminal thread and wakes up the interface.
+/// The colors that programs can ask for, in the order of the terminal: 256 of the palette, the
+/// text, the background and the cursor.
+pub type Colors = Arc<[Rgb]>;
+
+/// Only this much of a title is kept.
+const MAX_TITLE: usize = 500;
+/// Programs cannot copy more bytes than this.
+const MAX_COPIED: usize = 1_000_000;
+
+/// What the interface still has to look at. Only the latest of each kind counts, because nothing
+/// empties this while the window is minimized, and the output can go on for hours.
+#[derive(Debug, Default)]
+pub struct News {
+    /// The new title, or `None` in it for the usual one.
+    pub title: Option<Option<String>>,
+    /// Text that a program wants to have on the clipboard.
+    pub copied: Option<String>,
+    /// The shell has ended, with this exit code.
+    pub exit: Option<Option<i32>>,
+}
+
+/// What the terminal thread shares with the interface.
+struct Shared {
+    news: Mutex<News>,
+    /// Set when there is new output.
+    printed: AtomicBool,
+    colors: Mutex<Colors>,
+    window: Mutex<WindowSize>,
+    /// Since when answers are counted, and how many there were.
+    answers: Mutex<(Instant, u32)>,
+    /// Known as soon as the thread exists.
+    sender: OnceLock<EventLoopSender>,
+}
+
+/// The value is still good if another thread panicked while it had the lock.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Answers programs, notes what is new and wakes up the interface. Runs on the terminal thread.
 #[derive(Clone)]
 pub struct Proxy {
-    tx: Sender<Event>,
+    shared: Arc<Shared>,
     ctx: egui::Context,
-    /// Set when there is new output. A flag instead of a queued event, because nothing empties the
-    /// queue while the window is minimized and the output can go on for hours.
-    printed: Arc<AtomicBool>,
+}
+
+impl Proxy {
+    /// Answers right away: programs wait for it, and the next frame can be far off.
+    fn answer(&self, text: String) {
+        const SPAN: Duration = Duration::from_millis(100);
+        const MOST: u32 = 1_000;
+        {
+            // A program that asks without ever reading the answers would fill the memory.
+            let mut answers = lock(&self.shared.answers);
+            if answers.0.elapsed() > SPAN {
+                *answers = (Instant::now(), 0);
+            }
+            answers.1 += 1;
+            if answers.1 > MOST {
+                return;
+            }
+        }
+        if let Some(sender) = self.shared.sender.get() {
+            // Fails only after the shell has exited, when nobody is listening anymore.
+            drop(sender.send(Msg::Input(text.into_bytes().into())));
+        }
+    }
 }
 
 impl EventListener for Proxy {
     fn send_event(&self, event: Event) {
-        if matches!(event, Event::Wakeup) {
-            // The interface has not looked at the previous output yet, so it knows already.
-            if self.printed.swap(true, Ordering::AcqRel) {
+        let shared = &self.shared;
+        match event {
+            Event::PtyWrite(text) => return self.answer(text),
+            Event::ColorRequest(index, format) => {
+                let colors = Arc::clone(&lock(&shared.colors));
+                // Whatever comes after the background is a variant of the cursor.
+                if let Some(color) = colors.get(index).or(colors.last()) {
+                    self.answer(format(*color));
+                }
                 return;
             }
-        } else {
-            // The receiver only disappears together with the terminal itself.
-            drop(self.tx.send(event));
+            Event::TextAreaSizeRequest(format) => {
+                let window = *lock(&shared.window);
+                return self.answer(format(window));
+            }
+            Event::Wakeup => {
+                // The interface has not looked at the previous output yet, so it knows already.
+                if shared.printed.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+            }
+            Event::Title(title) => {
+                let title = title.chars().take(MAX_TITLE).collect();
+                if lock(&shared.news).title.replace(Some(title)).is_some() {
+                    return;
+                }
+            }
+            Event::ResetTitle => lock(&shared.news).title = Some(None),
+            Event::ClipboardStore(_, text) => {
+                if text.len() > MAX_COPIED {
+                    return;
+                }
+                lock(&shared.news).copied = Some(text);
+            }
+            Event::ChildExit(status) => lock(&shared.news).exit = Some(status.code()),
+            Event::Exit => {}
+            // Reading the clipboard from a program is not allowed.
+            Event::ClipboardLoad(..)
+            | Event::MouseCursorDirty
+            | Event::CursorBlinkingChange
+            | Event::Bell => return,
         }
         self.ctx.request_repaint();
     }
@@ -110,7 +201,6 @@ pub struct Terminal {
     pub dialect: Dialect,
     pub title: Option<String>,
     pub term: Arc<FairMutex<Term<Proxy>>>,
-    pub events: Receiver<Event>,
     sender: EventLoopSender,
     size: Size,
     /// Fraction of a line left over from smooth scrolling.
@@ -132,7 +222,7 @@ pub struct Terminal {
     asks_prompt: bool,
     /// When the terminal last printed something.
     last_output: Option<Instant>,
-    printed: Arc<AtomicBool>,
+    shared: Arc<Shared>,
 }
 
 /// Whether the process `pid` is what its terminal currently runs in the foreground.
@@ -153,6 +243,7 @@ impl Terminal {
         cwd: Option<&Path>,
         variables: Vec<(String, String)>,
         look: Look,
+        colors: Colors,
     ) -> Result<Self> {
         let program = shell.program.to_string_lossy().into_owned();
         let dialect = shell.dialect();
@@ -182,24 +273,32 @@ impl Terminal {
             columns: 80,
             lines: 24,
         };
-        let pty = tty::new(&options, window_size(size, (8.0, 16.0)), id)
-            .with_context(|| format!("could not start {program}"))?;
+        let window = window_size(size, (8.0, 16.0));
+        let pty =
+            tty::new(&options, window, id).with_context(|| format!("could not start {program}"))?;
         #[cfg(not(windows))]
         let shell_pid = pty.child().id();
         #[cfg(windows)]
         let shell_pid = pty.child_watcher().pid().map_or(0, Into::into);
-        let (tx, events) = channel();
-        let printed = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Shared {
+            news: Mutex::default(),
+            printed: AtomicBool::new(false),
+            colors: Mutex::new(colors),
+            window: Mutex::new(window),
+            answers: Mutex::new((Instant::now(), 0)),
+            sender: OnceLock::new(),
+        });
         let proxy = Proxy {
-            tx,
+            shared: Arc::clone(&shared),
             ctx: ctx.clone(),
-            printed: Arc::clone(&printed),
         };
         let term = Term::new(look.config(), &size, proxy.clone());
         let term = Arc::new(FairMutex::new(term));
         let event_loop = EventLoop::new(Arc::clone(&term), proxy, pty, true, false)
             .context("could not start the terminal")?;
         let sender = event_loop.channel();
+        // Nobody else has set it, and the thread starts only after this.
+        drop(shared.sender.set(event_loop.channel()));
         event_loop.spawn();
         Ok(Self {
             id,
@@ -208,7 +307,6 @@ impl Terminal {
             dialect,
             title: None,
             term,
-            events,
             sender,
             size,
             scroll_rest: 0.0,
@@ -223,7 +321,7 @@ impl Terminal {
             // by another one, which then always has a child.
             asks_prompt: cfg!(windows) && matches!(dialect, Dialect::Wsl | Dialect::Posix),
             last_output: None,
-            printed,
+            shared,
         })
     }
 
@@ -247,6 +345,15 @@ impl Terminal {
             .rev()
             .map(|column| grid[line][Column(column)].c);
         before.into_iter().find(|c| !c.is_whitespace())
+    }
+
+    /// What happened since this was asked last.
+    pub fn news(&self) -> News {
+        std::mem::take(&mut *lock(&self.shared.news))
+    }
+
+    pub fn set_colors(&self, colors: Colors) {
+        *lock(&self.shared.colors) = colors;
     }
 
     pub fn set_look(&self, look: Look) {
@@ -283,7 +390,7 @@ impl Terminal {
     /// Sends the queued command line once the shell has printed its prompt. Typing ahead would work
     /// as well, but shows the command twice. Returns how long to wait before asking again.
     pub fn flush_queue(&mut self) -> Option<Duration> {
-        if self.printed.swap(false, Ordering::AcqRel) {
+        if self.shared.printed.swap(false, Ordering::AcqRel) {
             self.last_output = Some(Instant::now());
         }
         const QUIET: Duration = Duration::from_millis(150);
@@ -348,8 +455,10 @@ impl Terminal {
         }
         self.size = size;
         self.term.lock().resize(size);
+        let window = window_size(size, cell);
+        *lock(&self.shared.window) = window;
         // As above: only fails once the shell is gone.
-        drop(self.sender.send(Msg::Resize(window_size(size, cell))));
+        drop(self.sender.send(Msg::Resize(window)));
     }
 
     pub fn size(&self) -> Size {
@@ -582,12 +691,25 @@ mod tests {
         scrollback: 100,
     };
 
+    fn colors() -> Colors {
+        let gray = |n: u8| Rgb { r: n, g: n, b: n };
+        (0..=255).chain([1, 2, 3]).map(gray).collect()
+    }
+
     const SHELL: &str = if cfg!(windows) { "cmd" } else { "sh" };
 
     #[test]
     fn notices_running_programs() -> Result<()> {
         let ctx = egui::Context::default();
-        let mut terminal = Terminal::spawn(&ctx, 1, &shell::find(SHELL), None, Vec::new(), LOOK)?;
+        let mut terminal = Terminal::spawn(
+            &ctx,
+            1,
+            &shell::find(SHELL),
+            None,
+            Vec::new(),
+            LOOK,
+            colors(),
+        )?;
         let wait_until = |terminal: &mut Terminal, idle| {
             let deadline = Instant::now() + Duration::from_secs(15);
             while terminal.is_idle() != idle && Instant::now() < deadline {
@@ -630,7 +752,7 @@ mod tests {
             is_substitute: false,
         };
         let ctx = egui::Context::default();
-        let mut terminal = Terminal::spawn(&ctx, 1, &shell, None, Vec::new(), LOOK)?;
+        let mut terminal = Terminal::spawn(&ctx, 1, &shell, None, Vec::new(), LOOK, colors())?;
         terminal.submit("one");
         terminal.submit("two");
         let deadline = Instant::now() + Duration::from_secs(6);
@@ -653,7 +775,15 @@ mod tests {
     fn runs_a_real_shell() -> Result<()> {
         let ctx = egui::Context::default();
         let variables = vec![("DELTA_TEST".to_owned(), "42".to_owned())];
-        let mut terminal = Terminal::spawn(&ctx, 1, &shell::find(SHELL), None, variables, LOOK)?;
+        let mut terminal = Terminal::spawn(
+            &ctx,
+            1,
+            &shell::find(SHELL),
+            None,
+            variables,
+            LOOK,
+            colors(),
+        )?;
         terminal.resize(
             Size {
                 columns: 60,
@@ -668,20 +798,55 @@ mod tests {
         };
         terminal.input(line.as_bytes());
         let deadline = Instant::now() + Duration::from_secs(10);
-        let mut code = None;
+        let (mut code, mut screen) = (None, String::new());
         while Instant::now() < deadline {
-            match terminal.events.recv_timeout(Duration::from_millis(50)) {
-                Ok(Event::ChildExit(status)) => code = status.code(),
-                // The last output is read between these two events.
-                Ok(Event::Exit) => break,
-                _ => {}
+            std::thread::sleep(Duration::from_millis(20));
+            code = code.or(terminal.news().exit);
+            let term = terminal.term.lock();
+            screen = term.grid().display_iter().map(|c| c.c).collect();
+            // The last output can be read after the end was noticed.
+            if code.is_some() && screen.contains("42delta") {
+                break;
             }
         }
-        assert_eq!(code, Some(3));
+        assert_eq!(code, Some(Some(3)));
         let term = terminal.term.lock();
-        let screen: String = term.grid().display_iter().map(|c| c.c).collect();
         assert!(screen.contains("42delta"), "{screen}");
         assert_eq!(term.columns(), 60);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn answers_without_a_frame_and_keeps_only_the_latest_news() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("shell");
+        // Asks for the background and for what the terminal is, as fish does when it starts.
+        let text = "stty raw -echo; printf '\\033]11;?\\007\\033[c'; \
+                    answer=$(dd bs=1 count=29 2>/dev/null | tr -d '\\033\\007'); stty sane; \
+                    i=0; while [ $i -lt 5000 ]; do i=$((i+1)); printf '\\033]2;title %s\\007' $i; done; \
+                    printf '\\033]52;c;ZGVsdGE=\\007'; echo \"<$answer>\"; sleep 5";
+        std::fs::write(&script, text)?;
+        let shell = Shell {
+            program: "/bin/sh".into(),
+            args: vec![script.display().to_string()],
+            is_substitute: false,
+        };
+        let ctx = egui::Context::default();
+        let terminal = Terminal::spawn(&ctx, 1, &shell, None, Vec::new(), LOOK, colors())?;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut screen = String::new();
+        while !screen.contains('>') && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            let term = terminal.term.lock();
+            screen = term.grid().display_iter().map(|c| c.c).collect();
+        }
+        assert!(screen.contains("]11;rgb:0202/0202/0202"), "{screen}");
+        assert!(screen.contains("[?6c"), "{screen}");
+        let news = terminal.news();
+        assert_eq!(news.title, Some(Some("title 5000".to_owned())));
+        assert_eq!(news.copied.as_deref(), Some("delta"));
+        assert_eq!(terminal.news().title, None);
         Ok(())
     }
 }

@@ -8,6 +8,7 @@ use egui::text::{LayoutJob, LayoutSection, TextFormat, TextWrapping};
 use egui::{Color32, Context, FontId, Painter, Pos2, Stroke, pos2};
 
 use super::draw::weight;
+use super::fonts;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Metrics {
@@ -110,6 +111,7 @@ impl<'a> Line<'a> {
     /// Adds `c` at `column`, occupying `cells` cells. Columns must not decrease.
     pub fn push(&mut self, column: usize, c: char, cells: usize, style: Style) {
         let ascii = c.is_ascii() && !c.is_ascii_control();
+        fonts::note_char(c);
         if cells == 0 && !ascii {
             // Combining mark: belongs to the previous character.
             if let Some(style) = self.run_style {

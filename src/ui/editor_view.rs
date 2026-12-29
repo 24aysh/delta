@@ -24,12 +24,12 @@ use crate::core::editing::{self, Motion, char_cells};
 use crate::core::settings::Settings;
 use crate::core::snippet::Session;
 use crate::core::syntax::{Highlighter, Span};
-use crate::core::wrap::{Row, Rows, column_in};
+use crate::core::wrap::{Row, Rows};
 use crate::lsp::Severity;
 
 const SCROLLBAR: f32 = 14.0;
-const MINIMAP: f32 = 110.0;
-const MINIMAP_LINE: f32 = 2.0;
+pub const MINIMAP: f32 = 110.0;
+pub const MINIMAP_LINE: f32 = 2.0;
 /// Columns that can be seen after the widest line.
 const SPARE: usize = 5;
 /// Columns beyond this are never painted.
@@ -266,9 +266,16 @@ pub fn show(
         visible_rows.first().map_or(0, |r| r.line)..visible_rows.last().map_or(0, |r| r.line + 1);
 
     // ----- syntax -------------------------------------------------------------------------------
-    let minimap_rows = geo
-        .minimap
-        .map(|r| minimap_range(r, view.scroll.y, row_count, rect, m));
+    let minimap = geo.minimap.map(|map| Minimap {
+        id: cx.id,
+        rect: map,
+        text: rect,
+        rows: row_count,
+        total: content_height / m.height,
+        metrics: m,
+        theme,
+    });
+    let minimap_rows = minimap.as_ref().map(|map| map.range(view.scroll.y));
     let parse_until = minimap_rows.as_ref().map_or(0, |r| {
         view.rows.get(&doc.buffer, r.end.saturating_sub(1)).line + 1
     });
@@ -317,22 +324,34 @@ pub fn show(
     // The visible parts of a range, one for each row, and whether the range goes on after the end
     // of the line.
     let (buffer, y_at) = (&doc.buffer, &y_of);
+    // What of each row is between the left and the right edge. Counting the columns of a very long
+    // line from its start for each match in it would take seconds.
+    let shown: Vec<Shown> = visible_rows
+        .iter()
+        .map(|row| Shown::new(buffer, row, &columns, tab))
+        .collect();
     let parts_of = |range: Range<usize>| {
         let from = view.rows.row_of(buffer, range.start, false);
         // A range that ends where a row wraps has nothing on the next one.
         let to = view.rows.row_of(buffer, range.end, !range.is_empty());
+        let shown = &shown;
         let rows = visible_rows.iter().enumerate();
-        let rows = rows.map(move |(i, row)| (first + i, row));
-        rows.filter(move |(index, _)| (from..=to).contains(index))
-            .map(move |(index, row)| {
+        let rows = rows.map(move |(i, row)| (first + i, row, &shown[i]));
+        rows.filter(move |(index, ..)| (from..=to).contains(index))
+            .map(move |(index, row, shown)| {
                 let line = buffer.line_start(row.line);
                 let start = range.start.max(line + row.start);
                 let end = range.end.min(line + row.end).max(start);
-                let x = |pos| x0 + column_in(buffer, row, pos, tab) as f32 * m.width;
+                let x = |pos| x0 + shown.column(buffer, pos, tab) as f32 * m.width;
                 let y = y_at(index);
                 let r = Rect::from_min_max(pos2(x(start), y), pos2(x(end), y + m.height));
                 (r, row.last && range.end > line + row.end)
             })
+    };
+    // Whether there can be something of a range in the window.
+    let is_shown = |range: &Range<usize>| {
+        let after = shown.partition_point(|s| s.range.end < range.start);
+        shown.get(after).is_some_and(|s| s.range.start <= range.end)
     };
     let paint_range = |range: Range<usize>, color: Color32, eol: bool, radius: f32| {
         for (mut r, goes_on) in parts_of(range) {
@@ -351,6 +370,9 @@ pub fn show(
     for (i, range) in cx.find_matches.iter().enumerate().skip(from) {
         if range.start > offsets.end {
             break;
+        }
+        if !is_shown(range) {
+            continue;
         }
         let color = if cx.find_current == Some(i) {
             theme.find_match
@@ -380,13 +402,13 @@ pub fn show(
         theme.selection_inactive
     };
     for sel in view.cursors.all().iter().filter(|s| !s.is_empty()) {
-        if sel.end() >= offsets.start && sel.start() <= offsets.end {
+        if is_shown(&sel.range()) {
             paint_range(sel.range(), selection_color, true, 3.0);
         }
     }
 
     for (_, range) in view.snippet.iter().flat_map(Session::ranges) {
-        if range.end >= offsets.start && range.start <= offsets.end {
+        if is_shown(range) {
             // An empty stop still shows as a thin mark.
             paint_range(range.clone(), theme.snippet_stop, range.is_empty(), 2.0);
         }
@@ -439,7 +461,7 @@ pub fn show(
         if problem.range.start > offsets.end {
             break;
         }
-        if problem.range.end < offsets.start {
+        if problem.range.end < offsets.start || !is_shown(&problem.range) {
             continue;
         }
         if problem.inner.unnecessary {
@@ -497,7 +519,8 @@ pub fn show(
                 .request_repaint_after(Duration::from_secs_f64(next + 0.01));
         }
         if !blink || phase < 0.5 {
-            for sel in view.cursors.all() {
+            let is_visible = |sel: &&Selection| is_shown(&(sel.head..sel.head));
+            for sel in view.cursors.all().iter().filter(is_visible) {
                 let (row, cell) = cell_of(sel.head, sel.row_end);
                 if visible.contains(&row) {
                     let corner = pos2(cell.left().round(), cell.top());
@@ -539,8 +562,34 @@ pub fn show(
         );
     }
 
-    if let (Some(map), Some(range)) = (geo.minimap, minimap_rows) {
-        minimap(ui, map, rect, range, doc, view, cx);
+    if let (Some(map), Some(range)) = (minimap, minimap_rows) {
+        let key = MinimapKey {
+            doc: doc.id,
+            generation: doc.highlighter.generation(),
+            version: doc.buffer.version(),
+            columns: view.rows.columns(),
+            first: range.start,
+            rect: map.rect,
+            dark: theme.dark,
+        };
+        let (rows, corner) = (&view.rows, map.rect.min);
+        map.show(ui, &mut view.scroll.y, &mut view.minimap, key, |range| {
+            let mut mesh = Mesh::default();
+            for (i, index) in range.enumerate() {
+                let row = rows.get(&doc.buffer, index);
+                let at = (corner.x, corner.y + i as f32 * MINIMAP_LINE);
+                add_ink(
+                    &mut mesh,
+                    &row,
+                    &doc.buffer,
+                    &doc.highlighter,
+                    at,
+                    tab,
+                    theme,
+                );
+            }
+            mesh
+        });
     }
 
     // ----- scrollbars ---------------------------------------------------------------------------
@@ -645,6 +694,57 @@ fn scroll_to_cursor(
     }
 }
 
+/// The part of a row that is between the left and the right edge of the window.
+struct Shown {
+    /// The chars, counted from the start of the text.
+    range: Range<usize>,
+    /// The columns where they begin and end.
+    from: usize,
+    to: usize,
+    /// The column of the first one in the unwrapped line, on which tabs depend.
+    column: usize,
+}
+
+impl Shown {
+    fn new(buffer: &Buffer, row: &Row, columns: &Range<usize>, tab: usize) -> Self {
+        let start = buffer.line_start(row.line);
+        let mut this = Self {
+            range: start + row.start..start + row.start,
+            from: row.indent,
+            to: row.indent,
+            column: row.column,
+        };
+        let text = buffer.rope().slice(start + row.start..start + row.end);
+        for c in text.chars() {
+            let cells = editing::char_cells(c, this.column + this.to - this.from, tab);
+            if this.to + cells < columns.start {
+                this.from += cells;
+                this.column += cells;
+                this.range.start += 1;
+            }
+            this.to += cells;
+            this.range.end += 1;
+            if this.to > columns.end {
+                break;
+            }
+        }
+        this
+    }
+
+    /// The column of a char, or of the edge that it is behind.
+    fn column(&self, buffer: &Buffer, pos: usize, tab: usize) -> usize {
+        if pos >= self.range.end {
+            return self.to;
+        }
+        let start = self.range.start;
+        let text = buffer.rope().slice(start..pos.max(start));
+        let end = text.chars().fold(self.column, |column, c| {
+            column + editing::char_cells(c, column, tab)
+        });
+        self.from + end - self.column
+    }
+}
+
 /// Paints a whole line, however long it is, and returns its width in columns.
 #[expect(clippy::too_many_arguments, reason = "plain painting parameters")]
 pub fn paint_line(
@@ -746,7 +846,7 @@ fn similar_words(
     cursors: usize,
 ) -> Vec<Range<usize>> {
     let (range, whole_word) = if primary.is_empty() {
-        (editing::word_at(buffer, primary.head), true)
+        (editing::short_word_at(buffer, primary.head), true)
     } else {
         (primary.range(), false)
     };
@@ -987,130 +1087,131 @@ fn paint_ruler(painter: &Painter, rect: Rect, doc: &Document, view: &View, cx: &
 
 // ----- minimap ----------------------------------------------------------------------------------
 
-/// Rows shown in the minimap. It scrolls proportionally when the file is taller than the map.
-fn minimap_range(map: Rect, scroll: f32, rows: usize, rect: Rect, m: &Metrics) -> Range<usize> {
-    let fits = (map.height() / MINIMAP_LINE) as usize;
-    if rows <= fits {
-        return 0..rows;
-    }
-    let max_scroll = (rows - 1) as f32 * m.height;
-    let page = rect.height() / m.height;
-    let extra = rows as f32 + page - fits as f32;
-    let first = (scroll / max_scroll.max(1.0) * extra) as usize;
-    let first = first.min(rows - 1);
-    first..(first + fits).min(rows)
+/// The minimap of a text, or of a comparison.
+pub struct Minimap<'a> {
+    pub id: Id,
+    pub rect: Rect,
+    /// Where the text is.
+    pub text: Rect,
+    pub rows: usize,
+    /// How far the text can be scrolled, counted in rows and including the last page.
+    pub total: f32,
+    pub metrics: &'a Metrics,
+    pub theme: &'a Theme,
 }
 
-fn minimap(
-    ui: &Ui,
-    map: Rect,
-    rect: Rect,
-    range: Range<usize>,
-    doc: &Document,
-    view: &mut View,
-    cx: &EditorCx<'_>,
-) {
-    let theme = cx.theme;
-    let m = cx.metrics;
-    let key = MinimapKey {
-        doc: doc.id,
-        generation: doc.highlighter.generation(),
-        version: doc.buffer.version(),
-        columns: view.rows.columns(),
-        first: range.start,
-        rect: map,
-        dark: theme.dark,
-    };
-    let cached = view.minimap.as_ref().filter(|(k, _)| *k == key);
-    let mesh = match cached {
-        Some((_, mesh)) => Arc::clone(mesh),
-        None => {
-            let mesh = Arc::new(minimap_mesh(map, range.clone(), doc, &view.rows, theme));
-            view.minimap = Some((key, Arc::clone(&mesh)));
-            mesh
+impl Minimap<'_> {
+    /// Rows shown in the minimap. It scrolls proportionally when the file is taller than the map.
+    pub fn range(&self, scroll: f32) -> Range<usize> {
+        let fits = (self.rect.height() / MINIMAP_LINE) as usize;
+        if self.rows <= fits {
+            return 0..self.rows;
         }
-    };
-    let painter = ui.painter_at(map);
-    let response = ui.interact(map, cx.id.with("minimap"), Sense::click_and_drag());
-
-    let top_row = view.scroll.y / m.height;
-    let page = rect.height() / m.height;
-    let slider = Rect::from_min_size(
-        pos2(
-            map.left(),
-            map.top() + (top_row - range.start as f32) * MINIMAP_LINE,
-        ),
-        vec2(map.width(), page * MINIMAP_LINE),
-    );
-    painter.add(egui::Shape::mesh(mesh));
-    if ui.rect_contains_pointer(map) || response.dragged() {
-        let color = if response.hovered() {
-            theme.minimap_slider_hover
-        } else {
-            theme.minimap_slider
-        };
-        painter.rect_filled(slider, 0.0, color);
+        let height = self.metrics.height;
+        let max_scroll = (self.total * height - self.text.height()).max(1.0);
+        let first = (scroll / max_scroll * (self.total - fits as f32)) as usize;
+        let first = first.min(self.rows - 1);
+        first..(first + fits).min(self.rows)
     }
-    if let Some(pos) = response.interact_pointer_pos() {
-        let rows = view.rows.len(&doc.buffer);
-        let shown = (range.len() as f32 * MINIMAP_LINE).max(1.0);
-        let target = if response.drag_started() || response.clicked() {
-            range.start as f32 + (pos.y - map.top()) / MINIMAP_LINE - page / 2.0
-        } else {
-            let by = response.drag_delta().y / shown * rows as f32;
-            top_row + by
+
+    /// Paints what `mesh` returns, unless nothing has changed, and scrolls with the mouse.
+    pub fn show(
+        &self,
+        ui: &Ui,
+        scroll: &mut f32,
+        cache: &mut Option<(MinimapKey, Arc<Mesh>)>,
+        key: MinimapKey,
+        mesh: impl FnOnce(Range<usize>) -> Mesh,
+    ) {
+        let (map, theme, height) = (self.rect, self.theme, self.metrics.height);
+        let range = self.range(*scroll);
+        let cached = cache.as_ref().filter(|(k, _)| *k == key);
+        let mesh = match cached {
+            Some((_, mesh)) => Arc::clone(mesh),
+            None => {
+                let mesh = Arc::new(mesh(range.clone()));
+                *cache = Some((key, Arc::clone(&mesh)));
+                mesh
+            }
         };
-        view.scroll.y = (target * m.height).max(0.0);
+        let painter = ui.painter_at(map);
+        let response = ui.interact(map, self.id.with("minimap"), Sense::click_and_drag());
+
+        let top_row = *scroll / height;
+        let page = self.text.height() / height;
+        let slider = Rect::from_min_size(
+            pos2(
+                map.left(),
+                map.top() + (top_row - range.start as f32) * MINIMAP_LINE,
+            ),
+            vec2(map.width(), page * MINIMAP_LINE),
+        );
+        painter.add(egui::Shape::mesh(mesh));
+        if ui.rect_contains_pointer(map) || response.dragged() {
+            let color = if response.hovered() {
+                theme.minimap_slider_hover
+            } else {
+                theme.minimap_slider
+            };
+            painter.rect_filled(slider, 0.0, color);
+        }
+        if let Some(pos) = response.interact_pointer_pos() {
+            let shown = (range.len() as f32 * MINIMAP_LINE).max(1.0);
+            let target = if response.drag_started() || response.clicked() {
+                range.start as f32 + (pos.y - map.top()) / MINIMAP_LINE - page / 2.0
+            } else {
+                let by = response.drag_delta().y / shown * self.rows as f32;
+                top_row + by
+            };
+            *scroll = (target * height).max(0.0);
+        }
     }
 }
 
-fn minimap_mesh(
-    map: Rect,
-    range: Range<usize>,
-    doc: &Document,
-    rows: &Rows,
+/// Adds one row of text to a minimap, as bars in the colors of the text.
+pub fn add_ink(
+    mesh: &mut Mesh,
+    row: &Row,
+    buffer: &Buffer,
+    highlighter: &Highlighter,
+    (left, y): (f32, f32),
+    tab: usize,
     theme: &Theme,
-) -> Mesh {
-    let mut mesh = Mesh::default();
-    let max = (map.width() - 6.0) as usize;
-    for (i, index) in range.enumerate() {
-        let y = map.top() + i as f32 * MINIMAP_LINE;
-        let row = rows.get(&doc.buffer, index);
-        let mut column = row.indent;
-        // Start column and color of the current run of ink.
-        let mut run: Option<(usize, Color32)> = None;
-        let mut close = |run: &mut Option<(usize, Color32)>, end: usize| {
-            if let Some((start, color)) = run.take() {
-                let x = map.left() + 4.0;
-                mesh.add_colored_rect(
-                    Rect::from_min_max(
-                        pos2(x + start as f32, y),
-                        pos2(x + end as f32, y + MINIMAP_LINE * 0.75),
-                    ),
-                    color,
-                );
-            }
-        };
-        for (c, span) in spanned(&doc.buffer, &doc.highlighter, &row) {
-            if column >= max {
-                break;
-            }
-            let color = span
-                .and_then(|s| s.color)
-                .map_or(theme.editor_fg, |[r, g, b]| Color32::from_rgb(r, g, b))
-                .gamma_multiply(0.5);
-            if c.is_whitespace() {
-                close(&mut run, column);
-            } else if run.is_none_or(|(_, current)| current != color) {
-                close(&mut run, column);
-                run = Some((column, color));
-            }
-            let in_line = column - row.indent + row.column;
-            column += char_cells(c, in_line, doc.indent.size);
+) {
+    let max = (MINIMAP - 6.0) as usize;
+    let mut column = row.indent;
+    // Start column and color of the current run of ink.
+    let mut run: Option<(usize, Color32)> = None;
+    let mut close = |run: &mut Option<(usize, Color32)>, end: usize| {
+        if let Some((start, color)) = run.take() {
+            let x = left + 4.0;
+            mesh.add_colored_rect(
+                Rect::from_min_max(
+                    pos2(x + start as f32, y),
+                    pos2(x + end as f32, y + MINIMAP_LINE * 0.75),
+                ),
+                color,
+            );
         }
-        close(&mut run, column.min(max));
+    };
+    for (c, span) in spanned(buffer, highlighter, row) {
+        if column >= max {
+            break;
+        }
+        let color = span
+            .and_then(|s| s.color)
+            .map_or(theme.editor_fg, |[r, g, b]| Color32::from_rgb(r, g, b))
+            .gamma_multiply(0.5);
+        if c.is_whitespace() {
+            close(&mut run, column);
+        } else if run.is_none_or(|(_, current)| current != color) {
+            close(&mut run, column);
+            run = Some((column, color));
+        }
+        let in_line = column - row.indent + row.column;
+        column += char_cells(c, in_line, tab);
     }
-    mesh
+    close(&mut run, column.min(max));
 }
 
 // ----- mouse ------------------------------------------------------------------------------------
@@ -1474,6 +1575,7 @@ mod tests {
     use egui::{Context, Event, MouseWheelUnit, RawInput, Shape, TouchPhase};
 
     use super::*;
+    use crate::core::diff;
     use crate::core::settings::Paths;
     use crate::ui::document::{Content, DiffView};
     use crate::ui::{App, Launch};
@@ -1553,9 +1655,56 @@ mod tests {
     fn swiping_a_comparison_is_calm() -> anyhow::Result<()> {
         let mut window = Window::new("")?;
         let group = &mut window.app.groups[0];
-        let diff = DiffView::new("a.txt".into(), false, "before\n", FITS);
+        let diff = {
+            let rows = diff::side_by_side("before\n", FITS);
+            DiffView::new("a.txt".into(), false, "before\n", FITS, rows)
+        };
         group.tabs[group.active].content = Content::Diff(Box::new(diff));
         swipe(window)
+    }
+
+    #[test]
+    fn comparisons_have_a_minimap() -> anyhow::Result<()> {
+        let mut window = Window::new("")?;
+        let old: String = (0..2_000).map(|n| format!("line {n}\n")).collect();
+        let new = old.replace("line 1500\n", "line 1500\nadded\n");
+        let rows = diff::side_by_side(&old, &new);
+        let group = &mut window.app.groups[0];
+        let diff = DiffView::new("a.txt".into(), false, &old, &new, rows);
+        assert_eq!(diff.changes.len(), 1);
+        assert_eq!(diff.changes[0].rows, 1501..1502);
+        assert!(diff.changes[0].adds && !diff.changes[0].removes);
+        group.tabs[group.active].content = Content::Diff(Box::new(diff));
+        window.frame(Vec::new());
+        window.frame(Vec::new());
+        let map = |window: &mut Window| {
+            let group = &mut window.app.groups[0];
+            let view = &group.tabs[group.active].view;
+            view.minimap
+                .as_ref()
+                .map(|(key, _)| (key.rect, view.scroll.y))
+        };
+        let (rect, scroll) = map(&mut window).context("there is no minimap")?;
+        assert_eq!(scroll, 0.0);
+        // A click goes there.
+        let button = |pressed| Event::PointerButton {
+            pos: rect.center(),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        window.frame(vec![Event::PointerMoved(rect.center())]);
+        window.frame(vec![button(true)]);
+        window.frame(vec![button(false)]);
+        assert!(map(&mut window).context("the minimap is gone")?.1 > 100.0);
+
+        let settings = &mut window.app.settings;
+        settings.minimap = false;
+        let group = &mut window.app.groups[0];
+        group.tabs[group.active].view.minimap = None;
+        window.frame(Vec::new());
+        assert!(map(&mut window).is_none());
+        Ok(())
     }
 
     /// Swipes to both sides over text that has nowhere to go.

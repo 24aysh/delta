@@ -1,12 +1,13 @@
 //! Installing, updating and removing extensions.
 
 use std::collections::HashSet;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 
 use super::app::{App, Focus, Message};
 use super::dialog::{Content, Dialog};
@@ -211,6 +212,12 @@ fn fetch(details: &Details, dir: &Path, steps: &mut Steps<'_>) -> Result<Install
     Ok(installed)
 }
 
+/// Turns a panic into an error. The job would stay on the list forever otherwise.
+fn guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    let result = catch_unwind(AssertUnwindSafe(work));
+    result.unwrap_or_else(|_| bail!("Delta cannot read this extension"))
+}
+
 fn downloads(id: &str) -> u32 {
     let has_package =
         servers::for_extension(&id.to_lowercase()).is_some_and(|s| s.npm_package().is_some());
@@ -268,7 +275,8 @@ impl App {
         let all = self.extensions.store().all().iter();
         let installed = all.map(|e| e.manifest.id.to_lowercase()).collect();
         self.spawn(move || {
-            let plan = Plan::prepare(&question.id, &installed, question.old.as_deref(), &job);
+            let old = question.old.as_deref();
+            let plan = guarded(|| Plan::prepare(&question.id, &installed, old, &job));
             Some(Message::Extension(Box::new(Event::Prepared {
                 question,
                 job,
@@ -449,12 +457,13 @@ impl App {
                     break;
                 }
                 let details = registry::details(&extra.id);
-                let result = details.and_then(|details| fetch(&details, &dir, &mut steps));
+                let result =
+                    details.and_then(|details| guarded(|| fetch(&details, &dir, &mut steps)));
                 // Nobody listens anymore once the window is closing.
                 drop(tx.send(event(&extra.id, result, false)));
                 ctx.request_repaint();
             }
-            let result = fetch(&plan.main, &dir, &mut steps);
+            let result = guarded(|| fetch(&plan.main, &dir, &mut steps));
             Some(event(&main, result, true))
         });
     }
@@ -470,6 +479,14 @@ impl App {
             self.end_job(job);
         }
         let installed = match result {
+            Ok(installed) if is_main && job.is_canceled() => {
+                // It was unpacked just before. The same version may have been there already.
+                let known = self.extensions.store().get(id);
+                if known.is_none_or(|known| known.dir != installed.dir) {
+                    extension::discard_later(installed.dir);
+                }
+                return;
+            }
             Ok(installed) => installed,
             Err(_) if job.is_canceled() => return,
             Err(e) => return self.error(format!("{id} could not be installed: {e:#}")),
@@ -523,8 +540,33 @@ impl App {
             self.set_verdict(&manifest.id, Verdict::new(&manifest));
         }
         self.release(id);
-        self.change_store(|store| store.remove(id));
         self.forget_update(id);
+        let Some(dir) = self.extensions.store().get(id).map(|e| e.dir.clone()) else {
+            return;
+        };
+        // On Windows this waits until the programs of the extension have ended.
+        let id = id.to_owned();
+        self.spawn(move || {
+            let result = extension::discard(&dir);
+            Some(Message::Extension(Box::new(Event::Removed { id, result })))
+        });
+    }
+
+    pub(super) fn removed(&mut self, id: &str, result: std::io::Result<()>) {
+        match result {
+            Ok(()) => self.change_store(|store| store.remove(id)),
+            Err(e) => self.error(format!(
+                "{id} could not be removed: {e}. Close the programs that use it and try again."
+            )),
+        }
+    }
+
+    /// Takes in what another window has installed or removed.
+    pub(super) fn check_extensions(&mut self) {
+        if self.extensions.is_outdated() {
+            self.extensions.reopen();
+            self.extensions_changed();
+        }
     }
 
     /// Stops the servers of an extension whose folder is about to go away. Windows does not delete
@@ -655,11 +697,19 @@ impl App {
         // Without a connection, opening the view again does not try again.
         self.extensions.checked_for_updates = true;
         self.spawn(move || {
-            let newest = |id: String| {
-                let version = registry::listing(&id)?.map(|l| l.version);
-                Ok((id.to_lowercase(), version))
+            let mut found = Vec::new();
+            let mut problem = None;
+            for id in ids {
+                match registry::listing(&id) {
+                    Ok(listing) => found.push((id.to_lowercase(), listing.map(|l| l.version))),
+                    Err(e) => problem = Some(e),
+                }
+            }
+            // One that fails must not hide the others. Without any answer, there is no connection.
+            let result = match problem {
+                Some(e) if found.is_empty() => Err(e),
+                _ => Ok(found),
             };
-            let result = ids.into_iter().map(newest).collect();
             Some(Message::Extension(Box::new(Event::Newer {
                 result,
                 asked_for,

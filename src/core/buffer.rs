@@ -199,6 +199,34 @@ impl Buffer {
 
     /// Text exactly as it should be written to disk.
     pub fn to_disk_string(&self) -> String {
+        self.snapshot().to_disk_string()
+    }
+
+    /// The text of now. Copying it costs nothing, so another thread can do the rest.
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            rope: self.rope.clone(),
+            eol: self.eol,
+            bom: self.bom,
+        }
+    }
+
+    pub fn line_of(&self, pos: usize) -> usize {
+        self.rope.char_to_line(pos.min(self.len_chars()))
+    }
+}
+
+/// A text with what belongs to it on disk.
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    rope: Rope,
+    eol: Eol,
+    bom: bool,
+}
+
+impl Snapshot {
+    /// Text exactly as it should be written to disk.
+    pub fn to_disk_string(&self) -> String {
         let text = self.rope.to_string();
         let text = match self.eol {
             Eol::Lf => text,
@@ -210,11 +238,9 @@ impl Buffer {
             text
         }
     }
+}
 
-    pub fn line_of(&self, pos: usize) -> usize {
-        self.rope.char_to_line(pos.min(self.len_chars()))
-    }
-
+impl Buffer {
     pub fn line_start(&self, line: usize) -> usize {
         self.rope
             .line_to_char(line.min(self.len_lines().saturating_sub(1)))

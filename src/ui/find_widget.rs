@@ -207,24 +207,25 @@ impl App {
 
     fn replace_all(&mut self) {
         self.update_find();
-        self.replace(0..self.find.matches.len());
+        self.replace(0..usize::MAX);
         self.update_find();
     }
 
+    /// Replaces some of the matches, also those beyond the ones that are shown.
     fn replace(&mut self, which: Range<usize>) {
         let query = self.find.query.clone();
         let Some(Ok(regex)) = query.compile() else {
             return;
         };
-        let ranges: Vec<Range<usize>> = self.find.matches[which.clone()].to_vec();
         let template = query.template(&regex, &self.find.replacement);
         let Some((doc, view)) = self.active_editor() else {
             return;
         };
         let text = doc.buffer.rope().to_string();
+        let ranges = find::find_up_to(&regex, &text, which.end);
+        let ranges = ranges.into_iter().skip(which.start);
         let texts = find::replacements(&regex, &text, which, &template);
         let edits: Vec<Edit> = ranges
-            .into_iter()
             .zip(texts)
             .map(|(range, text)| Edit::new(range, text))
             .collect();

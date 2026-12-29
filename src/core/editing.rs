@@ -474,17 +474,30 @@ impl Cursors {
     pub fn apply_edits(&mut self, buffer: &mut Buffer, edits: &[Edit]) {
         self.sync(buffer);
         let mut after = self.all.clone();
-        for edit in edits.iter().rev() {
-            let inserted = edit.text.chars().count();
-            for sel in &mut after {
-                for pos in [&mut sel.anchor, &mut sel.head] {
-                    if *pos >= edit.range.end && (*pos > edit.range.start || edit.range.is_empty())
-                    {
-                        *pos = *pos - edit.range.len() + inserted;
-                    } else if *pos > edit.range.start {
-                        *pos = (*pos).min(edit.range.start + inserted);
+        // How far the text behind each edit moves, for all edits up to it. Going through them once
+        // for every cursor would take seconds with thousands of both.
+        let mut moved = 0isize;
+        let shifts: Vec<(isize, usize)> = edits
+            .iter()
+            .map(|edit| {
+                let (inserted, before) = (edit.text.chars().count(), moved);
+                moved += inserted as isize - edit.range.len() as isize;
+                (before, inserted)
+            })
+            .collect();
+        for sel in &mut after {
+            for pos in [&mut sel.anchor, &mut sel.head] {
+                let passed = edits.partition_point(|edit| edit.range.end <= *pos);
+                let shift = match (edits.get(passed), shifts.get(passed)) {
+                    (Some(edit), Some((shift, inserted))) => {
+                        if *pos > edit.range.start {
+                            *pos = (*pos).min(edit.range.start + inserted);
+                        }
+                        *shift
                     }
-                }
+                    _ => moved,
+                };
+                *pos = pos.saturating_add_signed(shift);
             }
         }
         buffer.apply(edits, &self.all, &after, EditKind::Other);
@@ -1017,12 +1030,25 @@ impl Cursors {
 
     /// Replaces each selection (or the word under the caret) with `f` of its text.
     pub fn transform(&mut self, buffer: &mut Buffer, f: impl Fn(&str) -> String) {
-        self.edit_each(buffer, EditKind::Other, |buffer, sel, _| {
-            let range = if sel.is_empty() {
-                word_at(buffer, sel.head)
-            } else {
-                sel.range()
-            };
+        self.sync(buffer);
+        // Several cursors can be in one word, which changes only once.
+        let mut floor = 0;
+        let ranges: Vec<_> = self
+            .all
+            .iter()
+            .map(|sel| {
+                let range = if sel.is_empty() {
+                    word_at(buffer, sel.head)
+                } else {
+                    sel.range()
+                };
+                let start = range.start.max(floor);
+                floor = range.end.max(start);
+                start..floor
+            })
+            .collect();
+        self.edit_each(buffer, EditKind::Other, |buffer, sel, i| {
+            let range = ranges[i].clone();
             let text = f(&buffer.slice(range.clone()));
             let len = text.chars().count();
             let anchor = if sel.is_empty() { len } else { 0 };
@@ -1160,15 +1186,30 @@ fn word_right(buffer: &Buffer, from: usize) -> usize {
 
 /// The word touching `pos`, or an empty range.
 pub fn word_at(buffer: &Buffer, pos: usize) -> std::ops::Range<usize> {
-    let word = |p: usize| buffer.char_at(p).is_some_and(is_word);
-    let (mut start, mut end) = (pos, pos);
-    while start > 0 && word(start - 1) {
-        start -= 1;
-    }
-    while word(end) {
-        end += 1;
-    }
-    start..end
+    around(buffer, pos, usize::MAX, is_word)
+}
+
+/// Like [`word_at`], but empty for words of more than a few hundred letters. Those are data, and
+/// going through one again in every frame would be felt.
+pub fn short_word_at(buffer: &Buffer, pos: usize) -> std::ops::Range<usize> {
+    const MOST: usize = 500;
+    let word = around(buffer, pos, MOST, is_word);
+    if word.len() < MOST { word } else { pos..pos }
+}
+
+/// The chars on both sides of `pos` that `is_part` takes, at most `most` on each side.
+fn around(
+    buffer: &Buffer,
+    pos: usize,
+    most: usize,
+    is_part: impl Fn(char) -> bool,
+) -> std::ops::Range<usize> {
+    let pos = pos.min(buffer.len_chars());
+    let after = buffer.rope().chars_at(pos);
+    let end = pos + after.take(most).take_while(|c| is_part(*c)).count();
+    // Going backwards, `next` is the char before.
+    let before = buffer.rope().chars_at(pos).reversed();
+    pos - before.take(most).take_while(|c| is_part(*c)).count()..end
 }
 
 /// Range selected by a double click: a word, a run of spaces or a run of punctuation.
@@ -1181,19 +1222,7 @@ pub fn token_at(buffer: &Buffer, pos: usize) -> std::ops::Range<usize> {
         return pos..pos;
     };
     let kind = class(c);
-    let same = |p: usize| {
-        buffer
-            .char_at(p)
-            .is_some_and(|c| c != '\n' && class(c) == kind)
-    };
-    let (mut start, mut end) = (pos, pos);
-    while start > 0 && same(start - 1) {
-        start -= 1;
-    }
-    while same(end) {
-        end += 1;
-    }
-    start..end
+    around(buffer, pos, usize::MAX, |c| c != '\n' && class(c) == kind)
 }
 
 fn smart_home(buffer: &Buffer, pos: usize) -> usize {
@@ -1690,5 +1719,49 @@ mod tests {
         );
         let b = Buffer::from_text("a\n\tb\n");
         assert!(!Indent::detect(&b, Indent::default()).spaces);
+    }
+
+    #[test]
+    fn a_word_with_two_cursors_changes_once() {
+        let mut buffer = Buffer::from_text("abcdef gh");
+        let mut cursors = Cursors::default();
+        cursors.set_all(vec![
+            Selection::caret(1),
+            Selection::caret(4),
+            Selection::caret(8),
+        ]);
+        cursors.transform(&mut buffer, str::to_uppercase);
+        assert_eq!(buffer.rope().to_string(), "ABCDEF GH");
+        cursors.set_all(vec![Selection::new(0, 2), Selection::caret(4)]);
+        cursors.transform(&mut buffer, str::to_lowercase);
+        assert_eq!(buffer.rope().to_string(), "abcdef GH");
+    }
+
+    #[test]
+    fn cursors_move_with_many_edits() {
+        let mut buffer = Buffer::from_text("abc def ghi");
+        let mut cursors = Cursors::default();
+        let carets = [0, 2, 4, 5, 9, 11].map(Selection::caret);
+        cursors.set_all(carets.to_vec());
+        let edits = [
+            Edit::new(0..0, "--"),
+            Edit::new(1..3, "X"),
+            Edit::new(5..5, "+"),
+            Edit::new(8..11, ""),
+        ];
+        cursors.apply_edits(&mut buffer, &edits);
+        assert_eq!(buffer.rope().to_string(), "--aX d+ef ");
+        let heads: Vec<usize> = cursors.all().iter().map(|s| s.head).collect();
+        assert_eq!(heads, [2, 4, 5, 7, 10]);
+    }
+
+    #[test]
+    fn long_words_are_not_searched_in_every_frame() {
+        let buffer = Buffer::from_text(&format!("ab {} cd", "x".repeat(5_000)));
+        assert_eq!(short_word_at(&buffer, 1), 0..2);
+        assert_eq!(short_word_at(&buffer, 2_000), 2_000..2_000);
+        assert_eq!(word_at(&buffer, 2_000), 3..5_003);
+        assert_eq!(token_at(&buffer, 2), 0..2);
+        assert_eq!(word_at(&buffer, buffer.len_chars()), 5_004..5_006);
     }
 }

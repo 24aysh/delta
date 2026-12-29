@@ -1,6 +1,6 @@
 [package]
 name = "delta"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.92"
 description = "Delta: a fast, native code editor that looks and feels like VS Code"
@@ -18,6 +18,8 @@ path = "src/main.rs"
 [dependencies]
 eframe = { version = "0.35", default-features = false, features = ["glow", "wayland", "x11", "accesskit"] }
 egui = "0.35"
+# Part of egui, which ends the program when this cannot read a font.
+skrifa = "0.42"
 alacritty_terminal = "0.26"
 anyhow = "1"
 dirs = "6"

@@ -188,16 +188,32 @@ pub fn show(root: &Path, rev: &str, path: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Runs git for some files, several times if there are too many for one command line.
 fn with_paths(root: &Path, args: &[&str], paths: &[PathBuf]) -> Result<()> {
+    // Windows allows 32,767 chars, Linux about two million bytes together with the environment.
+    const ROOM: usize = if cfg!(windows) { 20_000 } else { 500_000 };
     let paths: Vec<String> = paths
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
-    let mut all: Vec<&str> = vec!["--literal-pathspecs"];
-    all.extend(args);
-    all.push("--");
-    all.extend(paths.iter().map(String::as_str));
-    run(root, &all).map(drop)
+    let mut rest = paths.as_slice();
+    loop {
+        let mut used = 0;
+        let fitting = rest.iter().take_while(|path| {
+            used += path.len() + 3;
+            used <= ROOM
+        });
+        let (now, later) = rest.split_at(fitting.count().max(1).min(rest.len()));
+        let mut all: Vec<&str> = vec!["--literal-pathspecs"];
+        all.extend(args);
+        all.push("--");
+        all.extend(now.iter().map(String::as_str));
+        run(root, &all)?;
+        rest = later;
+        if rest.is_empty() {
+            return Ok(());
+        }
+    }
 }
 
 pub fn stage(root: &Path, paths: &[PathBuf]) -> Result<()> {

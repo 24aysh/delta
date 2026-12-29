@@ -301,6 +301,7 @@ impl Call {
             .then(|| format!("{}/{}", self.signature.index + 1, self.signature.count));
         let counter_width = if counter.is_some() { 34.0 } else { 0.0 };
         job.wrap.max_width = width - 2.0 * PADDING - counter_width;
+        fonts::note_text(&job.text);
         let label = ui.painter().layout_job(job);
         let look = Look {
             theme,

@@ -15,6 +15,7 @@ use super::dialog::Dialog;
 use super::draw::{self, IconButton, Input, Scrollbar, Text};
 use super::extension_page::{Loaded, Page};
 use super::file_icons;
+use super::fonts;
 use super::installer::{Job, Plan, Question, is_incomplete};
 use super::marketplace::{Answer, Fetch, Market, RECOMMENDED, Recommended, Verdict};
 use super::menu::{Menu, Row as MenuRow, item};
@@ -64,6 +65,11 @@ pub enum Event {
         question: Question,
         job: Arc<Job>,
         result: Result<Option<Arc<Plan>>>,
+    },
+    /// The folder of an extension is gone, or could not be deleted.
+    Removed {
+        id: String,
+        result: std::io::Result<()>,
     },
     Installed {
         id: String,
@@ -129,6 +135,16 @@ impl Extensions {
 
     pub fn store(&self) -> &Store {
         self.store.get_or_init(|| Store::open(&self.dir))
+    }
+
+    /// Whether another window has changed what is installed.
+    pub fn is_outdated(&self) -> bool {
+        self.store.get().is_some_and(Store::is_outdated)
+    }
+
+    /// Reads what is installed again, the next time somebody needs it.
+    pub fn reopen(&mut self) {
+        self.store.take();
     }
 
     pub fn store_mut(&mut self) -> Option<&mut Store> {
@@ -619,6 +635,7 @@ impl App {
     pub(super) fn extension_event(&mut self, event: Event) {
         match event {
             Event::Icons(file, result) => self.icons_loaded(&file, result),
+            Event::Removed { id, result } => self.removed(&id, result),
             Event::Market(born, answer) => {
                 if let Some(market) = self.extensions.market.as_mut().filter(|m| m.born == born) {
                     market.answer(answer);
@@ -1164,6 +1181,7 @@ pub fn show_problem(ui: &mut Ui, rect: &mut Rect, problem: &str, theme: &Theme) 
     job.append(problem, 0.0, text.format());
     job.wrap.max_width = rect.width() - 62.0;
     job.wrap.max_rows = 8;
+    fonts::note_text(&job.text);
     let galley = ui.painter().layout_job(job);
     let top = rect.top() + 8.0;
     draw::icon(

@@ -208,10 +208,16 @@ pub fn near(dir: &Path, root: Option<&Path>) -> Option<PathBuf> {
 
 /// The interpreter for files in `dir`: the chosen one, else one near it, else that of the system.
 pub fn used(chosen: Option<PathBuf>, dir: &Path, root: Option<&Path>) -> Option<Interpreter> {
+    // One that came with the folder is not started without being asked for, also if a setting for
+    // all folders leads there.
     if let Some(chosen) = chosen {
-        return Interpreter::ask(chosen);
+        let is_inside = root.is_some_and(|root| chosen.starts_with(root));
+        return if is_inside {
+            Some(Interpreter::read(chosen))
+        } else {
+            Interpreter::ask(chosen)
+        };
     }
-    // One that came with the folder is not started without being asked for.
     let near = near(dir, root).map(Interpreter::read);
     near.or_else(|| platform::programs(SYSTEM, Vec::new()).find_map(Interpreter::ask))
 }
@@ -731,5 +737,22 @@ mod tests {
         };
         assert!(command.starts_with("source ") && command.contains("activate"));
         assert!(command.trim_end_matches('\'').ends_with("science"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_interpreter_in_the_open_folder_is_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let python = dir.path().join("env").join("bin").join("python");
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        let ran = dir.path().join("ran");
+        let script = format!("#!/bin/sh\ntouch '{}'\necho Python 3.9.1\n", ran.display());
+        std::fs::write(&python, script).unwrap();
+        platform::make_executable(&python).unwrap();
+        let chosen = from_setting("${workspaceFolder}/env/bin/python", Some(dir.path()));
+        assert_eq!(chosen.as_ref(), Some(&python));
+        let found = used(chosen.clone(), dir.path(), Some(dir.path())).unwrap();
+        assert_eq!((found.version.as_str(), ran.exists()), ("", false));
+        assert_eq!(used(chosen, dir.path(), None).unwrap().version, "3.9.1");
     }
 }

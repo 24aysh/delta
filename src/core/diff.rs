@@ -1,6 +1,11 @@
 //! Line diffs, for the gutter change bars and the side-by-side diff editor.
 
-use similar::{Algorithm, DiffOp, capture_diff_slices};
+use std::time::{Duration, Instant};
+
+use similar::{Algorithm, DiffOp, capture_diff_slices_deadline};
+
+/// After this, the rest of two very different texts is taken as one change.
+const PATIENCE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChangeKind {
@@ -22,8 +27,14 @@ fn lines(text: &str) -> Vec<&str> {
     text.split('\n').map(|l| l.trim_end_matches('\r')).collect()
 }
 
+/// Compares line by line. This can take long, so it belongs on a worker thread.
+fn compare(old: &str, new: &str) -> Vec<DiffOp> {
+    let deadline = Instant::now().checked_add(PATIENCE);
+    capture_diff_slices_deadline(Algorithm::Myers, &lines(old), &lines(new), deadline)
+}
+
 pub fn changes(old: &str, new: &str) -> Vec<Change> {
-    capture_diff_slices(Algorithm::Myers, &lines(old), &lines(new))
+    compare(old, new)
         .into_iter()
         .filter_map(|op| {
             let new = op.new_range();
@@ -52,7 +63,7 @@ pub struct Row {
 
 pub fn side_by_side(old: &str, new: &str) -> Vec<Row> {
     let mut rows = Vec::new();
-    for op in capture_diff_slices(Algorithm::Myers, &lines(old), &lines(new)) {
+    for op in compare(old, new) {
         let (o, n) = (op.old_range(), op.new_range());
         let changed = !matches!(op, DiffOp::Equal { .. });
         for i in 0..o.len().max(n.len()) {

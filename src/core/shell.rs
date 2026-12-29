@@ -230,6 +230,8 @@ fn usual_args(program: &Path) -> &'static [&'static str] {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dialect {
     Posix,
+    /// Nushell, which has `;` for `&&` and escapes only in double quotes.
+    Nu,
     /// A POSIX shell in the Windows Subsystem for Linux, where files have other paths.
     Wsl,
     PowerShell,
@@ -254,6 +256,7 @@ impl Dialect {
             "pwsh" | "powershell" => Self::PowerShell,
             "cmd" => Self::Cmd,
             "wsl" => Self::Wsl,
+            "nu" => Self::Nu,
             _ => Self::Posix,
         }
     }
@@ -318,6 +321,7 @@ impl Dialect {
     fn is_plain(self, value: &str) -> bool {
         let safe = match self {
             Self::Posix | Self::Wsl => "/._-+,@%",
+            Self::Nu => "/\\._-",
             Self::PowerShell => "/\\._-+:",
             Self::Cmd => "/\\._-+:~",
         };
@@ -340,7 +344,21 @@ impl Dialect {
         };
         match (self, quote) {
             (Self::Posix | Self::Wsl, '"') => escaped('\\', "\"\\$`"),
-            (Self::Posix | Self::Wsl, _) => value.replace('\'', r"'\''"),
+            // The backslash goes out of the quotes too: fish takes `\'` in them for a quote.
+            (Self::Posix | Self::Wsl, _) => {
+                let mut out = String::with_capacity(value.len());
+                for c in value.chars() {
+                    match c {
+                        '\\' => out.push_str(r"'\\'"),
+                        '\'' => out.push_str(r"'\''"),
+                        c => out.push(c),
+                    }
+                }
+                out
+            }
+            (Self::Nu, '"') => escaped('\\', "\"\\"),
+            // There is no way to write one here. The file will not be found, but nothing else runs.
+            (Self::Nu, _) => value.replace('\'', ""),
             // It takes typographic quotes for real ones.
             (Self::PowerShell, '"') => escaped('`', "\"`$\u{201C}\u{201D}\u{201E}"),
             (Self::PowerShell, _) => ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}']
@@ -413,8 +431,8 @@ impl Line {
             }
         } else {
             // These shells do not join a quoted and an unquoted part to one word.
-            if begins && dialect == Dialect::PowerShell {
-                self.out.push_str("& ");
+            if begins {
+                self.call_text();
             }
             self.out.push('"');
             for piece in &word {
@@ -446,11 +464,19 @@ impl Line {
         self.out.replace_range(at..at + 2, command);
     }
 
+    /// Writes what makes a command of a quoted text, which is only a text to some shells.
+    fn call_text(&mut self) {
+        match self.dialect {
+            Dialect::PowerShell => self.out.push_str("& "),
+            Dialect::Nu => self.out.push('^'),
+            _ => {}
+        }
+    }
+
     fn open_quote(&mut self, quote: char) {
         self.end_word();
-        if self.begins && self.dialect == Dialect::PowerShell {
-            // A text on its own is not a command.
-            self.out.push_str("& ");
+        if self.begins {
+            self.call_text();
         }
         self.begins = false;
         self.out.push(quote);
@@ -480,6 +506,10 @@ impl Line {
             self.out.truncate(self.out.trim_end().len());
             self.out.push_str("; if ($?) { ");
             self.blocks += 1;
+        } else if self.dialect == Dialect::Nu {
+            // It does not go on after an error.
+            self.out.truncate(self.out.trim_end().len());
+            self.out.push_str("; ");
         } else {
             self.out.push_str("&& ");
         }
@@ -659,5 +689,40 @@ mod tests {
         assert_eq!(line("cd /d $plain"), r"cd /d C:\x\a.exe");
         assert_eq!(line("cc $dash"), r"cc .\-x.c");
         assert_eq!(line("\"$exe\""), format!("\"{FILE}\""));
+    }
+
+    #[test]
+    fn command_lines_for_nushell() {
+        let line = |template| fill(Dialect::Nu, template);
+        assert_eq!(
+            line("cd $dir && g++ $fileName -o $exe && $exe"),
+            r#"cd "D:\\my dir\\"; g++ "a b.cpp" -o "C:\\my dir\\a$b.exe"; ^"C:\\my dir\\a$b.exe""#
+        );
+        assert_eq!(line("cc $dash"), "cc ./-x.c");
+    }
+
+    /// In fish, a backslash before a quote escapes it even in single quotes.
+    #[cfg(unix)]
+    #[test]
+    fn values_arrive_unchanged_in_all_shells() {
+        let nasty = [
+            r"a\",
+            r"a\'; echo no; '",
+            r"\\'",
+            "it's",
+            "$(echo no)`echo no`",
+            "a\nb",
+            "~ * [x] {a,b} !",
+        ];
+        for shell in ["sh", "bash", "zsh", "fish"] {
+            for value in nasty {
+                let line = Dialect::of(shell).fill("printf %s x$v", &[("$v", value.to_owned())]);
+                let Ok(out) = Command::new(shell).args(["-c", &line]).output() else {
+                    continue;
+                };
+                let out = String::from_utf8_lossy(&out.stdout).into_owned();
+                assert_eq!(out, format!("x{value}"), "{shell}: {line}");
+            }
+        }
     }
 }

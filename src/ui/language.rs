@@ -23,6 +23,10 @@ const MAX_CRASHES: usize = 3;
 const CRASH_WINDOW: Duration = Duration::from_secs(180);
 /// How long saving waits for a file to be formatted.
 const MAX_FORMAT: Duration = Duration::from_millis(1500);
+/// How long a server may take to introduce itself. Some look through the whole project first.
+const MAX_START: Duration = Duration::from_secs(120);
+/// The least time between two rounds of questions that a server asks for.
+const REFRESH: Duration = Duration::from_secs(1);
 /// Pause in typing after which problems are asked for.
 const SETTLED: Duration = Duration::from_millis(300);
 
@@ -48,6 +52,12 @@ struct Server {
     progress: Option<String>,
     idle_since: Option<Instant>,
     crashes: Vec<Instant>,
+    /// When the program was started, or looked for.
+    since: Instant,
+    /// When the server last wanted that its problems are asked for again.
+    refreshed: Option<Instant>,
+    /// It wants that again, but has to wait for the end of the pause.
+    wants_refresh: bool,
 }
 
 /// The servers of a document, found out once and again when the file changes its name or language.
@@ -66,6 +76,8 @@ pub struct Languages {
     pub(super) hover: Option<Hover>,
     pub(super) call: Option<Call>,
     pub(super) link: Option<Link>,
+    /// The document, version and word that was last asked about with Ctrl held.
+    pub(super) link_asked: Option<(DocId, u64, std::ops::Range<usize>)>,
     pub(super) actions: Option<PendingActions>,
     /// Servers whose problems with starting were reported already.
     reported: HashSet<&'static str>,
@@ -257,6 +269,7 @@ impl App {
         let languages = &mut self.languages;
         languages.assigned.clear();
         (languages.hover, languages.call, languages.link) = (None, None, None);
+        languages.link_asked = None;
     }
 
     /// Finds the servers for the visible documents and tells all of them what has changed.
@@ -335,7 +348,33 @@ impl App {
         if !idle.is_empty() {
             self.stop_servers(|id| idle.contains(&id));
         }
+        self.give_up_starting();
         self.pull_problems();
+    }
+
+    /// Ends servers that never answer the first message.
+    fn give_up_starting(&mut self) {
+        let mut late = Vec::new();
+        for server in &self.languages.servers {
+            if matches!(&server.state, State::Running(client) if !client.is_ready()) {
+                match MAX_START.checked_sub(server.since.elapsed()) {
+                    Some(rest) => self.ctx.request_repaint_after(rest),
+                    None => late.push((server.id, server.spec.name)),
+                }
+            }
+        }
+        for (id, name) in late {
+            self.forget_questions(id);
+            if let Some(server) = self.languages.servers.iter_mut().find(|s| s.id == id) {
+                // Dropping the client ends its server in the background.
+                server.state = State::Failed;
+                server.opened.clear();
+            }
+            self.error(format!(
+                "{name} did not answer within two minutes and was stopped. \"Language Servers: \
+                 Restart\" starts it again."
+            ));
+        }
     }
 
     /// Saves files whose server takes too long to format them.
@@ -367,6 +406,21 @@ impl App {
     /// Asks for the problems of documents from servers that do not report them by themselves.
     fn pull_problems(&mut self) {
         let mut questions = Vec::new();
+        for server in self
+            .languages
+            .servers
+            .iter_mut()
+            .filter(|s| s.wants_refresh)
+        {
+            let since = server.refreshed.map(|at| at.elapsed());
+            match since.and_then(|since| REFRESH.checked_sub(since)) {
+                Some(rest) => self.ctx.request_repaint_after(rest),
+                None => {
+                    server.pulled.clear();
+                    (server.refreshed, server.wants_refresh) = (Some(Instant::now()), false);
+                }
+            }
+        }
         for server in &self.languages.servers {
             let State::Running(client) = &server.state else {
                 continue;
@@ -391,12 +445,13 @@ impl App {
         }
         for (server, doc, version, path) in questions {
             self.languages
-                .cancel(|ask| matches!(ask, Ask::Problems { doc: d, .. } if *d == doc));
+                .cancel(|ask| matches!(ask, Ask::Problems { server: s, doc: d, .. } if (*s, *d) == (server, doc)));
             self.languages.ask(
                 server,
                 &path,
                 Request::Diagnostics,
                 Ask::Problems {
+                    server,
                     doc,
                     path: path.clone(),
                 },
@@ -451,6 +506,9 @@ impl App {
                 progress: None,
                 idle_since: None,
                 crashes: Vec::new(),
+                since: Instant::now(),
+                refreshed: None,
+                wants_refresh: false,
             });
             self.start_server(server, spec, root, choice);
             found.push(server);
@@ -503,6 +561,7 @@ impl App {
         match result {
             Ok(client) => {
                 server.state = State::Running(*client);
+                server.since = Instant::now();
                 self.log(spec.name, "Started");
             }
             Err(problem) => {
@@ -523,7 +582,7 @@ impl App {
         match event {
             Event::Ready => self.log(name, "Ready"),
             Event::Progress(text) => server.progress = text,
-            Event::RefreshDiagnostics => server.pulled.clear(),
+            Event::RefreshDiagnostics => server.wants_refresh = true,
             Event::Diagnostics { path, items } => {
                 let encoding = self.languages.encoding(id);
                 let doc = self.docs.values().find(|d| d.path.as_ref() == Some(&path));
@@ -559,18 +618,7 @@ impl App {
 
     fn server_ended(&mut self, id: u64, text: &str) {
         self.problems.forget(id);
-        let lost: Vec<(u64, u64)> = self
-            .languages
-            .pending
-            .keys()
-            .filter(|k| k.0 == id)
-            .copied()
-            .collect();
-        for key in lost {
-            if let Some(ask) = self.languages.pending.remove(&key) {
-                self.answered(id, ask, Err(String::new()));
-            }
-        }
+        self.forget_questions(id);
         let Some(server) = self.languages.servers.iter_mut().find(|s| s.id == id) else {
             return;
         };
@@ -593,6 +641,22 @@ impl App {
                 "{} stopped working. \"Language Servers: Restart\" starts it again. {text}",
                 spec.name
             )),
+        }
+    }
+
+    /// Goes on without the answers of a server that will not give any.
+    fn forget_questions(&mut self, id: u64) {
+        let lost: Vec<(u64, u64)> = self
+            .languages
+            .pending
+            .keys()
+            .filter(|k| k.0 == id)
+            .copied()
+            .collect();
+        for key in lost {
+            if let Some(ask) = self.languages.pending.remove(&key) {
+                self.answered(id, ask, Err(String::new()));
+            }
         }
     }
 }

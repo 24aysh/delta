@@ -53,11 +53,16 @@ impl App {
     /// The interpreter that the user decided for, here or in the settings. Without one, an
     /// environment near the file is used, or the interpreter of the system.
     pub(super) fn chosen_interpreter(&self) -> Option<PathBuf> {
-        let folder = self.root.clone().unwrap_or_default();
-        let selected = self.state.interpreters.get(&folder);
-        selected.filter(|path| path.is_file()).cloned().or_else(|| {
+        self.selected_interpreter().or_else(|| {
             python::from_setting(&self.settings.python_interpreter, self.root.as_deref())
         })
+    }
+
+    /// The one that was selected for the open folder.
+    fn selected_interpreter(&self) -> Option<PathBuf> {
+        let folder = self.root.clone().unwrap_or_default();
+        let selected = self.state.interpreters.get(&folder);
+        selected.filter(|path| path.is_file()).cloned()
     }
 
     pub(super) fn has_selected_interpreter(&self) -> bool {
@@ -212,7 +217,14 @@ impl App {
             return None;
         }
         let name = shell.program.file_stem()?.to_string_lossy();
-        python::activation(&self.chosen_interpreter()?, &name.to_ascii_lowercase())
+        // The setting can lead into any folder that is opened, whose scripts nobody has chosen.
+        let python = self.selected_interpreter().or_else(|| {
+            let python = self.chosen_interpreter()?;
+            let root = self.root.as_deref();
+            let is_inside = root.is_some_and(|root| python.starts_with(root));
+            (!is_inside).then_some(python)
+        })?;
+        python::activation(&python, &name.to_ascii_lowercase())
     }
 }
 

@@ -1,16 +1,17 @@
 //! The editor area: groups, tabs, breadcrumbs, the diff viewer and the welcome page.
 
 use std::path::{Path, is_separator};
-use std::time::Duration;
 
 use egui::emath::GuiRounding as _;
-use egui::{Align2, Color32, Id, PointerButton, Rect, Sense, Ui, Vec2, WidgetType, pos2, vec2};
+use egui::{
+    Align2, Color32, Id, Mesh, PointerButton, Rect, Sense, Ui, Vec2, WidgetType, pos2, vec2,
+};
 
 use super::app::{Action, App, divider};
 use super::commands::Cmd;
-use super::document::{Content, DiffView, Tab, View};
+use super::document::{Content, DiffView, MinimapKey, Tab, View};
 use super::draw::{self, IconButton, Scrollbar, Text, ToolbarRight};
-use super::editor_view::{self, EditorCx, EditorEvent};
+use super::editor_view::{self, EditorCx, EditorEvent, MINIMAP, MINIMAP_LINE, Minimap};
 use super::grid::{Line, Metrics, Style};
 use super::menu::{Menu, item};
 use super::preview::previewed;
@@ -18,6 +19,7 @@ use super::theme::Theme;
 use super::{codicon, file_icons};
 use crate::core::files;
 use crate::core::platform;
+use crate::core::wrap::Rows;
 
 const TABS: f32 = 35.0;
 const CRUMBS: f32 = 22.0;
@@ -148,6 +150,7 @@ impl App {
                     diff,
                     &mut tab.view,
                     &self.editor_metrics,
+                    self.settings.minimap,
                     &theme,
                 );
             }
@@ -871,7 +874,68 @@ fn paint_mark(painter: &egui::Painter, center: egui::Pos2, width: f32, color: Co
     }
 }
 
+/// Marks the changes of a comparison along its scrollbar: what is gone left, what is new right.
+fn paint_changes(ui: &Ui, track: Rect, diff: &DiffView, theme: &Theme) {
+    let count = diff.rows.len().max(1) as f32;
+    let middle = track.center().x;
+    // Many changes can fall on the same pixels.
+    let mut painted = [f32::MIN; 2];
+    for change in &diff.changes {
+        let y_of = |row: usize| (track.top() + row as f32 / count * track.height()).round();
+        let top = y_of(change.rows.start);
+        let bottom = y_of(change.rows.end).max(top + 3.0);
+        let sides = [
+            (
+                change.removes,
+                track.left() + 1.0..middle,
+                theme.diff_removed,
+            ),
+            (change.adds, middle..track.right(), theme.diff_added),
+        ];
+        for ((shown, x, color), painted) in sides.into_iter().zip(&mut painted) {
+            let top = top.max(*painted);
+            if shown && bottom > top {
+                let part = Rect::from_min_max(pos2(x.start, top), pos2(x.end, bottom));
+                draw::fill(ui.painter(), part, color);
+                *painted = bottom;
+            }
+        }
+    }
+}
+
+/// The new text of a comparison as a minimap, with the changes behind it.
+fn diff_mesh(range: std::ops::Range<usize>, map: Rect, diff: &DiffView, theme: &Theme) -> Mesh {
+    let mut mesh = Mesh::default();
+    let y_of = |row: usize| map.top() + (row - range.start) as f32 * MINIMAP_LINE;
+    let from = diff.changes.partition_point(|c| c.rows.end <= range.start);
+    for change in &diff.changes[from..] {
+        if change.rows.start >= range.end {
+            break;
+        }
+        let part = Rect::from_min_max(
+            pos2(map.left(), y_of(change.rows.start.max(range.start))),
+            pos2(map.right(), y_of(change.rows.end.min(range.end))),
+        );
+        let color = if change.adds {
+            theme.diff_added
+        } else {
+            theme.diff_removed
+        };
+        mesh.add_colored_rect(part, color);
+    }
+    let (new, rows) = (&diff.new, Rows::default());
+    for index in range.clone() {
+        if let Some(line) = diff.rows[index].new {
+            let row = rows.get(&new.buffer, line);
+            let at = (map.left(), y_of(index));
+            editor_view::add_ink(&mut mesh, &row, &new.buffer, &new.highlighter, at, 4, theme);
+        }
+    }
+    mesh
+}
+
 /// Side-by-side, read-only comparison.
+#[expect(clippy::too_many_arguments, reason = "parts of the application")]
 fn show_diff(
     ui: &mut Ui,
     rect: Rect,
@@ -879,6 +943,7 @@ fn show_diff(
     diff: &mut DiffView,
     view: &mut View,
     m: &Metrics,
+    minimap: bool,
     theme: &Theme,
 ) {
     let response = ui.interact(rect, id, Sense::click_and_drag());
@@ -909,7 +974,13 @@ fn show_diff(
             }
         });
     }
-    let area = rect.with_max_x(rect.right() - 14.0);
+    let track = rect.with_min_x(rect.right() - 14.0);
+    let mut area = rect.with_max_x(track.left());
+    // Both texts have to keep enough room.
+    let map = (minimap && rect.width() > 640.0).then(|| {
+        area.max.x -= MINIMAP;
+        rect.with_min_x(area.right()).with_max_x(track.left())
+    });
     let half = (area.width() / 2.0).round();
     let wheel = draw::wheel(ui, rect);
     view.scroll.y -= wheel.y;
@@ -918,7 +989,38 @@ fn show_diff(
         .scroll(ui, rect, &mut view.scroll.x, -wheel.x, side);
     let shift = view.shift().x.round_to_pixels(ui.pixels_per_point());
     let content = diff.rows.len() as f32 * m.height;
-    view.scroll.y = view.scroll.y.clamp(0.0, (content - rect.height()).max(0.0));
+    let max_scroll = (content - rect.height()).max(0.0);
+    view.scroll.y = view.scroll.y.clamp(0.0, max_scroll);
+    if let Some(map) = map {
+        let map = Minimap {
+            id,
+            rect: map,
+            text: rect,
+            rows: diff.rows.len(),
+            total: diff.rows.len() as f32,
+            metrics: m,
+            theme,
+        };
+        let range = map.range(view.scroll.y);
+        let until = diff.rows[range.clone()].iter().filter_map(|row| row.new);
+        let until = until.max().map_or(0, |line| line + 1);
+        if diff.new.advance(until, theme) {
+            ui.ctx().request_repaint();
+        }
+        let key = MinimapKey {
+            doc: 0,
+            generation: diff.new.highlighter.generation(),
+            version: diff.new.buffer.version(),
+            columns: None,
+            first: range.start,
+            rect: map.rect,
+            dark: theme.dark,
+        };
+        map.show(ui, &mut view.scroll.y, &mut view.minimap, key, |range| {
+            diff_mesh(range, map.rect, diff, theme)
+        });
+        view.scroll.y = view.scroll.y.min(max_scroll);
+    }
     let first = (view.scroll.y / m.height) as usize;
     let last = (first + (rect.height() / m.height) as usize + 2).min(diff.rows.len());
     let mut widest = view.widest;
@@ -944,10 +1046,7 @@ fn show_diff(
             if new_side { row.new } else { row.old }
         };
         let until = (first..last).filter_map(line_of).max().map_or(0, |l| l + 1);
-        let more =
-            side.highlighter
-                .advance(&side.buffer, &theme.tokens, until, Duration::from_millis(6));
-        if more {
+        if side.advance(until, theme) {
             ui.ctx().request_repaint();
         }
         let digits = (side.buffer.len_lines().max(1).ilog10() + 1).max(3) as f32;
@@ -1012,6 +1111,6 @@ fn show_diff(
         content,
         viewport: rect.height(),
     };
-    let track = rect.with_min_x(rect.right() - 14.0);
+    paint_changes(ui, track, diff, theme);
     bar.show(ui, id.with("scroll"), track, &mut view.scroll.y, theme);
 }

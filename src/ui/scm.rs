@@ -13,6 +13,8 @@ use super::draw::{self, IconButton, Input, Text, ToolbarRight};
 use super::file_icons;
 use super::menu::{Menu, item};
 use super::search_view::badge;
+use crate::core::buffer::Buffer;
+use crate::core::diff;
 use crate::core::files;
 use crate::core::git::{self, Entry, FileState, Status};
 
@@ -325,17 +327,22 @@ impl App {
                 };
                 (show(""), open.unwrap_or_else(disk))
             };
+            // As the editor holds them, with the same ends of lines on both sides.
+            let plain = |text: &str| Buffer::from_text(text).rope().to_string();
+            let (old, new) = (plain(&old), plain(&new));
+            let rows = diff::side_by_side(&old, &new);
             Some(Message::Diff {
                 path,
                 staged,
                 old,
                 new,
+                rows,
             })
         });
     }
 
-    pub(super) fn show_diff(&mut self, path: PathBuf, staged: bool, old: &str, new: &str) {
-        let diff = Box::new(DiffView::new(path, staged, old, new));
+    pub(super) fn show_diff(&mut self, diff: DiffView) {
+        let (staged, diff) = (diff.staged, Box::new(diff));
         let group = &mut self.groups[self.active_group];
         let same = group.tabs.iter().position(|t| match &t.content {
             Content::Diff(d) => d.path == diff.path && d.staged == staged,
@@ -344,6 +351,7 @@ impl App {
         match same {
             Some(i) => {
                 group.tabs[i].content = Content::Diff(diff);
+                group.tabs[i].view.minimap = None;
                 group.activate(i);
             }
             None => self.add_tab(Content::Diff(diff), true),

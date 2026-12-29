@@ -74,6 +74,7 @@ impl Text {
     }
 
     pub fn layout(&self, painter: &Painter, text: &str, max_width: f32) -> Arc<Galley> {
+        fonts::note_text(text);
         let mut job = LayoutJob::default();
         job.append(text, 0.0, self.format());
         truncate(&mut job, max_width);

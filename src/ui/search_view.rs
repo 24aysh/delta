@@ -9,7 +9,7 @@ use egui::{Id, Key, Rect, Sense, Ui, WidgetType, pos2, vec2};
 
 use super::app::{Action, App, CancelFlag, Message};
 use super::draw::{self, IconButton, Input, Text, ToolbarRight};
-use super::{codicon, file_icons};
+use super::{codicon, file_icons, fonts};
 use crate::core::files::{self, Contents};
 use crate::core::find::Query;
 use crate::core::platform;
@@ -29,6 +29,7 @@ pub struct SearchView {
     collapsed: HashSet<PathBuf>,
     id: u64,
     running: bool,
+    is_replacing: bool,
     /// A search has finished since the query last changed.
     finished: bool,
     limited: bool,
@@ -313,6 +314,7 @@ impl App {
             job.append(&message, 0.0, Text::new(color).format());
             job.wrap.max_width = right - left;
             job.wrap.max_rows = 5;
+            fonts::note_text(&job.text);
             let galley = ui.painter().layout_job(job);
             let height = galley.size().y;
             ui.painter().galley(pos2(left, y), galley, color);
@@ -429,6 +431,7 @@ impl App {
                         job.append(&part.iter().collect::<String>(), 0.0, format);
                     }
                     draw::truncate(&mut job, area.width());
+                    fonts::note_text(&job.text);
                     let galley = ui.painter().layout_job(job);
                     draw::paint_galley(
                         ui.painter(),
@@ -459,55 +462,91 @@ impl App {
         }
     }
 
-    /// Replaces in every listed file: open documents through undoable edits, others on disk.
+    /// Replaces in every listed file: open documents through undoable edits, others on disk, which
+    /// can take seconds and happens on a worker thread.
     fn replace_in_files(&mut self) {
         let query = self.search.query.clone();
         let Some(Ok(regex)) = query.compile() else {
             return;
         };
+        // The list is still the one from before, and replacing twice could go wrong.
+        if std::mem::replace(&mut self.search.is_replacing, true) {
+            return;
+        }
         let replacement = self.search.replacement.clone();
-        let paths: Vec<PathBuf> = self.search.results.iter().map(|r| r.path.clone()).collect();
-        let (mut count, mut changed) = (0, 0);
-        let mut errors = Vec::new();
-        for path in paths {
-            let open = self
-                .docs
-                .values_mut()
-                .find(|d| d.path.as_ref() == Some(&path));
-            let replaced = if let Some(doc) = open {
-                let text = doc.buffer.rope().to_string();
-                let (new, n) = workspace_search::replace_text(&query, &regex, &text, &replacement);
-                doc.buffer.set_text(&new, &[]);
-                Ok(n)
-            } else {
-                files::read(&path).and_then(|(contents, _)| match contents {
-                    Contents::Text(text) => {
-                        let (new, n) =
-                            workspace_search::replace_text(&query, &regex, &text, &replacement);
-                        if n > 0 {
-                            files::write(&path, &new)?;
-                        }
-                        Ok(n)
-                    }
-                    Contents::Binary => Ok(0),
-                })
+        let mut done = Replaced::default();
+        let mut others = Vec::new();
+        for path in self.search.results.iter().map(|r| r.path.clone()) {
+            let mut docs = self.docs.values_mut();
+            let Some(doc) = docs.find(|d| d.path.as_ref() == Some(&path)) else {
+                others.push(path);
+                continue;
             };
-            match replaced {
-                Ok(n) => {
-                    count += n;
-                    changed += usize::from(n > 0);
+            let text = doc.buffer.rope().to_string();
+            let (new, n) = workspace_search::replace_text(&query, &regex, &text, &replacement);
+            doc.buffer.set_text(&new, &[]);
+            done.add(n);
+        }
+        self.spawn(move || {
+            for path in others {
+                let replaced = files::read(&path).and_then(|(contents, _)| {
+                    let Contents::Text(text) = contents else {
+                        return Ok(0);
+                    };
+                    let (new, n) =
+                        workspace_search::replace_text(&query, &regex, &text, &replacement);
+                    if n > 0 {
+                        files::write(&path, &new)?;
+                    }
+                    Ok(n)
+                });
+                match replaced {
+                    Ok(n) => done.add(n),
+                    Err(e) => done.errors.push(format!("{e:#}")),
                 }
-                Err(e) => errors.push(format!("{e:#}")),
+            }
+            Some(Message::Replaced(done))
+        });
+    }
+
+    pub(super) fn replaced(&mut self, done: Replaced) {
+        self.search.is_replacing = false;
+        // A full disk would fill the window with messages.
+        const MOST: usize = 3;
+        let more = done.errors.len().saturating_sub(MOST);
+        for (i, error) in done.errors.into_iter().enumerate() {
+            if i < MOST {
+                self.error(error);
+            } else {
+                self.log("error", &error);
             }
         }
-        for error in errors {
-            self.error(error);
+        if more > 0 {
+            self.error(format!(
+                "{more} more files were not changed. The Output panel lists them."
+            ));
         }
         self.notify(format!(
-            "Replaced {count} occurrences across {changed} files."
+            "Replaced {} occurrences across {} files.",
+            done.count, done.files
         ));
         self.search.search_soon();
         self.refresh_git();
+    }
+}
+
+/// What came of replacing in files.
+#[derive(Debug, Default)]
+pub struct Replaced {
+    count: usize,
+    files: usize,
+    errors: Vec<String>,
+}
+
+impl Replaced {
+    fn add(&mut self, count: usize) {
+        self.count += count;
+        self.files += usize::from(count > 0);
     }
 }
 

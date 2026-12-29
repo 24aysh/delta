@@ -47,17 +47,27 @@ pub struct Request {
 pub fn search_text(regex: &Regex, text: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     for (line, content) in text.lines().enumerate() {
+        // Counted on from match to match: a file can be a single line with thousands of them.
+        let (mut byte, mut chars) = (0, 0);
+        let mut indent = None;
         for m in regex.find_iter(content).filter(|m| !m.is_empty()) {
-            let start = content[..m.start()].chars().count();
+            let start = chars + content[byte..m.start()].chars().count();
             let len = m.as_str().chars().count();
-            let trimmed = content.chars().take_while(|c| c.is_whitespace()).count();
+            (byte, chars) = (m.end(), start + len);
+            let trimmed = *indent
+                .get_or_insert_with(|| content.chars().take_while(|c| c.is_whitespace()).count());
             // Start at the text, but keep the match visible in long lines.
             let from = if start > trimmed + 60 {
                 start - 30
             } else {
                 trimmed.min(start)
             };
-            let mut preview: String = content.chars().skip(from).take(PREVIEW_CHARS).collect();
+            let before = content[..m.start()].char_indices().rev();
+            let first = before
+                .take(start - from)
+                .last()
+                .map_or(m.start(), |(i, _)| i);
+            let mut preview: String = content[first..].chars().take(PREVIEW_CHARS).collect();
             let mut offset = start - from;
             if from > trimmed {
                 preview.insert(0, '…');
@@ -70,6 +80,9 @@ pub fn search_text(regex: &Regex, text: &str) -> Vec<Hit> {
                 highlight: offset.min(shown)..(offset + len).min(shown),
                 preview,
             });
+            if hits.len() > MAX_RESULTS {
+                break;
+            }
         }
         if hits.len() > MAX_RESULTS {
             break;
@@ -254,5 +267,22 @@ mod tests {
         let regex = query.compile().unwrap().unwrap();
         let (text, n) = replace_text(&query, &regex, "let user_id = order_id;\n", "$1Id");
         assert_eq!((text.as_str(), n), ("let userId = orderId;\n", 2));
+    }
+
+    #[test]
+    fn matches_in_one_long_line_are_counted_on() {
+        let regex = Regex::new("é+x").unwrap();
+        let text = "  ääx éx ".to_owned() + &"ä".repeat(100) + "ééx" + &"ä".repeat(400);
+        let hits = search_text(&regex, &text);
+        let columns: Vec<_> = hits.iter().map(|h| h.columns.clone()).collect();
+        assert_eq!(columns, [6..8, 109..112]);
+        for hit in &hits {
+            let shown = hit.preview.chars().skip(hit.highlight.start);
+            let shown: String = shown.take(hit.highlight.len()).collect();
+            assert!(regex.is_match(&shown), "{shown}");
+        }
+        assert!(hits[0].preview.starts_with("ääx") && hits[1].preview.starts_with('…'));
+        let many = search_text(&Regex::new("a").unwrap(), &"a".repeat(400_000));
+        assert_eq!(many.len(), MAX_RESULTS + 1);
     }
 }

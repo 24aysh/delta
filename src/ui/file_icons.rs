@@ -6,7 +6,7 @@ use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
 use egui::{Align2, Color32, FontData, FontFamily, FontId, Painter, Pos2, Rect, Vec2};
 
@@ -14,7 +14,7 @@ use super::app::{Action, App, Message};
 use super::extensions::{Event, Filter, Request};
 use super::pictures::Pictures;
 use super::quick::Quick;
-use super::{draw, icons};
+use super::{draw, fonts, icons};
 use crate::core::icon_theme::{Icon, IconTheme};
 use crate::core::lang;
 use crate::core::settings::SETI;
@@ -198,20 +198,26 @@ fn load(file: &Path) -> Result<Loaded> {
     let family = |path: &PathBuf| FontFamily::Name(path.to_string_lossy().into());
     let read = |path: &PathBuf| {
         let bytes = std::fs::read(path).ok()?;
-        // A font that egui cannot read would end the program.
-        let mut fonts = fontdb::Database::new();
-        fonts.load_font_data(bytes.clone());
+        let is_readable = fonts::is_readable(&bytes, 0);
         let family = InsertFontFamily {
             family: family(path),
             priority: FontPriority::Highest,
         };
         let name = path.to_string_lossy();
         let font = FontInsert::new(&name, FontData::from_owned(bytes), vec![family]);
-        (!fonts.is_empty()).then_some(font)
+        is_readable.then_some(font)
     };
+    let fonts: Vec<FontInsert> = theme.fonts.iter().filter_map(read).collect();
+    if let Some(first) = theme.fonts.first() {
+        ensure!(
+            !fonts.is_empty(),
+            "The font of the file icon theme cannot be read: {}",
+            first.display()
+        );
+    }
     Ok(Loaded {
         families: theme.fonts.iter().map(family).collect(),
-        fonts: theme.fonts.iter().filter_map(read).collect(),
+        fonts,
         has_folders: theme
             .folder(Path::new("folder"), false, false, false)
             .is_some(),

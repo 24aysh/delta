@@ -24,6 +24,10 @@ pub fn read(path: &Path) -> Result<(Contents, Option<SystemTime>)> {
     if meta.is_dir() {
         bail!("{} is a folder", path.display());
     }
+    // Reading a pipe or a device could wait forever or never end.
+    if !meta.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
     if meta.len() > MAX_FILE_SIZE {
         bail!("{} is too large to open (over 64 MB)", path.display());
     }
@@ -269,6 +273,34 @@ impl Tree {
         self.rebuild();
     }
 
+    /// The folders to read again. That is done with [`Scan::read`] on another thread.
+    pub fn scan(&self) -> Scan {
+        let mut dirs: Vec<PathBuf> = self.expanded.iter().cloned().collect();
+        dirs.push(self.root.clone());
+        Scan {
+            root: self.root.clone(),
+            dirs,
+        }
+    }
+
+    /// Takes over what was read, except for folders that were expanded or collapsed since then.
+    pub fn update(&mut self, scanned: Scanned) {
+        if scanned.root != self.root {
+            return;
+        }
+        for (dir, nodes) in scanned.dirs {
+            let Some(nodes) = nodes else {
+                self.expanded.remove(&dir);
+                self.children.remove(&dir);
+                continue;
+            };
+            if dir == self.root || self.expanded.contains(&dir) {
+                self.children.insert(dir, nodes);
+            }
+        }
+        self.rebuild();
+    }
+
     fn load(&mut self, dir: PathBuf) {
         // An unreadable folder simply shows up empty, as in VS Code.
         let nodes = list(&dir).unwrap_or_default();
@@ -294,6 +326,33 @@ impl Tree {
             if expanded {
                 self.collect(&node.path, depth + 1, rows);
             }
+        }
+    }
+}
+
+/// Folders of a [`Tree`] that have to be read again.
+pub struct Scan {
+    root: PathBuf,
+    dirs: Vec<PathBuf>,
+}
+
+/// What is in these folders now. Those without a list are gone.
+#[derive(Debug)]
+pub struct Scanned {
+    root: PathBuf,
+    dirs: Vec<(PathBuf, Option<Vec<Node>>)>,
+}
+
+impl Scan {
+    pub fn read(self) -> Scanned {
+        let read = |dir: PathBuf| {
+            let is_there = dir == self.root || dir.is_dir();
+            let nodes = is_there.then(|| list(&dir).unwrap_or_default());
+            (dir, nodes)
+        };
+        Scanned {
+            dirs: self.dirs.into_iter().map(read).collect(),
+            root: self.root,
         }
     }
 }
@@ -410,5 +469,51 @@ mod tests {
         assert!(matches!(read(&path)?.0, Contents::Binary));
         assert!(read(dir.path()).is_err());
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pipes_and_devices_are_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        for path in [pipe.as_path(), Path::new("/dev/zero")] {
+            let error = read(path).err().unwrap().to_string();
+            assert!(error.ends_with("is not a regular file"), "{error}");
+        }
+    }
+
+    #[test]
+    fn folders_are_read_again_on_another_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b] = ["a", "b"].map(|name| dir.path().join(name));
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        let mut tree = Tree::new(dir.path().to_path_buf());
+        tree.set_expanded(&a, true);
+        tree.set_expanded(&b, true);
+        fs::write(b.join("new"), "").unwrap();
+        fs::remove_dir(&a).unwrap();
+        let scan = tree.scan();
+        let scanned = std::thread::spawn(|| scan.read()).join().unwrap();
+        tree.update(scanned);
+        let names = |tree: &Tree| {
+            tree.rows()
+                .iter()
+                .map(|r| r.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&tree), ["b", "new"]);
+        assert!(!tree.is_expanded(&a));
+        // Collapsed while the folders were read.
+        let scanned = tree.scan().read();
+        tree.set_expanded(&b, false);
+        tree.update(scanned);
+        assert_eq!(names(&tree), ["b"]);
+        // Another folder was opened in the meantime.
+        let mut other = Tree::new(b.clone());
+        other.update(tree.scan().read());
+        assert_eq!(names(&other), ["new"]);
     }
 }
