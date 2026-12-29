@@ -6,7 +6,7 @@ export const site = {
 }
 
 /** The version of the files in `public/downloads`. */
-export const version = "0.1.1"
+export const version = "0.1.2"
 
 /** The names that `make package` gives them. */
 const packed = {
