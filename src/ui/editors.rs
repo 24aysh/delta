@@ -13,6 +13,7 @@ use super::draw::{self, IconButton, Scrollbar, Text, ToolbarRight};
 use super::editor_view::{self, EditorCx, EditorEvent};
 use super::grid::{Line, Metrics, Style};
 use super::menu::{Menu, item};
+use super::preview::previewed;
 use super::theme::Theme;
 use super::{codicon, file_icons};
 use crate::core::files;
@@ -88,6 +89,10 @@ impl App {
                 })
             }),
             Content::Diff(diff) => Some(diff.path.clone()),
+            Content::Preview(preview) => {
+                let doc = self.docs.get(&preview.doc);
+                doc.and_then(|d| d.path.clone())
+            }
             Content::Welcome | Content::Extension(_) => None,
         };
         let on_disk = doc.and_then(|d| d.path.as_ref());
@@ -124,6 +129,15 @@ impl App {
             Content::Extension(id) => {
                 let (tab, id) = (tab.id, id.clone());
                 return self.show_extension_page(ui, body, tab, &id);
+            }
+            Content::Preview(preview) => {
+                let (tab, mut preview) = (tab.id, std::mem::take(&mut **preview));
+                self.show_preview(ui, body, tab, &mut preview);
+                let tab = self.groups[index].active_tab_mut();
+                if let Some(Content::Preview(place)) = tab.map(|t| &mut t.content) {
+                    **place = preview;
+                }
+                return;
             }
             Content::Diff(diff) => {
                 let id = Self::editor_id(tab.id);
@@ -316,6 +330,24 @@ impl App {
         if split.show(ui, bar.next(), &theme).clicked() {
             self.active_group = index;
             self.actions.push(Action::Run(Cmd::SplitEditor));
+        }
+
+        let tab = self.groups[index].active_tab();
+        let doc = tab.and_then(Tab::doc).and_then(|id| self.docs.get(&id));
+        let preview = if tab.is_some_and(|t| previewed(t).is_some()) {
+            Some((codicon::GO_TO_FILE, "Show Source", Cmd::ShowSource))
+        } else if doc.is_some_and(|d| d.lang.id == "markdown" && !d.binary) {
+            let label = "Open Preview to the Side (Ctrl+K V)";
+            Some((codicon::OPEN_PREVIEW, label, Cmd::OpenPreviewAside))
+        } else {
+            None
+        };
+        if let Some((glyph, label, cmd)) = preview {
+            let button = IconButton::new(glyph, label).salt(index);
+            if button.show(ui, bar.next(), &theme).clicked() {
+                self.active_group = index;
+                self.actions.push(Action::Run(cmd));
+            }
         }
 
         let runnable = self.groups[index]

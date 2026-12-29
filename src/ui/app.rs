@@ -24,8 +24,10 @@ use super::grid::Metrics;
 use super::inertia::Inertia;
 use super::keymap::{Keymap, Stroke};
 use super::language::Languages;
+use super::markdown::Parsed;
 use super::menu::Menu;
 use super::panel::{Panel, ShellsFor};
+use super::preview::{Preview, previewed};
 use super::problems::Problems;
 use super::python::{self, Python};
 use super::quick::{Found, Quick};
@@ -98,6 +100,8 @@ pub enum Message {
     /// Places to choose from, with a hint that says what they are.
     Places(&'static str, Vec<Found>),
     Extension(Box<extensions::Event>),
+    /// The text of the preview in a tab.
+    Preview(u64, Box<Parsed>),
 }
 
 /// Things the interface asks for; carried out after the frame has been drawn.
@@ -274,6 +278,8 @@ pub struct App {
     pub(super) keymap: Keymap,
     /// The first half of a chord that waits for the second.
     pub(super) chord: Option<Stroke>,
+    /// A paste came for the V that is being pressed.
+    pub(super) pasted: bool,
     /// How far back Ctrl+Tab went while Ctrl is held.
     pub(super) cycling: Option<usize>,
     /// Whether the side bar, the panel and full screen were on before Zen Mode.
@@ -369,6 +375,7 @@ impl App {
             status_note: None,
             keymap: Keymap::default(),
             chord: None,
+            pasted: false,
             cycling: None,
             zen: None,
             escaped_at: None,
@@ -1022,13 +1029,18 @@ impl App {
     }
 
     fn drop_unused_docs(&mut self) {
-        let used: Vec<DocId> = self
-            .groups
-            .iter()
-            .flat_map(|g| &g.tabs)
-            .filter_map(Tab::doc)
-            .collect();
-        self.docs.retain(|id, _| used.contains(id));
+        let tabs = || self.groups.iter().flat_map(|g| &g.tabs);
+        let edited: Vec<DocId> = tabs().filter_map(Tab::doc).collect();
+        let previewed: Vec<DocId> = tabs().filter_map(previewed).collect();
+        self.docs.retain(|id, doc| {
+            if edited.contains(id) {
+                return true;
+            }
+            // Changes that were not saved went with their editor. A preview goes on with the file.
+            previewed.contains(id)
+                && doc.path.is_some()
+                && (!doc.is_dirty() || doc.reload().is_ok())
+        });
     }
 
     /// Closes tabs, asking first when that would lose changes.
@@ -1102,6 +1114,7 @@ impl App {
         let content = match self.active_tab().map(|t| &t.content) {
             Some(Content::Text(id)) => Content::Text(*id),
             Some(Content::Extension(id)) => Content::Extension(id.clone()),
+            Some(Content::Preview(p)) => Content::Preview(Box::new(Preview::new(p.doc))),
             _ => Content::Welcome,
         };
         // The rows go along, because the scroll position counts them.
@@ -1110,8 +1123,7 @@ impl App {
             (view.cursors.clone(), view.rows.clone(), view.scroll)
         });
         let at = self.active_group + 1;
-        self.groups.insert(at, Group::default());
-        self.group_weights.insert(at, 1.0);
+        self.insert_group(at);
         self.active_group = at;
         self.add_tab(content, false);
         if let (Some((cursors, rows, scroll)), Some(tab)) = (view, self.groups[at].active_tab_mut())
@@ -1120,6 +1132,20 @@ impl App {
             tab.view.rows = rows;
             tab.view.scroll = scroll;
         }
+    }
+
+    fn insert_group(&mut self, at: usize) {
+        self.groups.insert(at, Group::default());
+        self.group_weights.insert(at, 1.0);
+    }
+
+    /// The group to the right of the active one, which is made if there is none.
+    pub(super) fn group_beside(&mut self) -> usize {
+        let at = self.active_group + 1;
+        if at == self.groups.len() {
+            self.insert_group(at);
+        }
+        at
     }
 
     // ----- navigation history -------------------------------------------------------------------
@@ -1445,6 +1471,7 @@ impl App {
                     self.fonts_replaced();
                 }
                 Message::Extension(event) => self.extension_event(*event),
+                Message::Preview(tab, text) => self.preview_ready(tab, (*text).into()),
                 Message::FontFamilies(key, names) => self.pick_font(key, names),
                 Message::Watcher(Ok(watcher)) => self.watcher = Some(watcher),
                 Message::Watcher(Err(e)) => {
@@ -1626,6 +1653,10 @@ impl App {
                 .unwrap_or_default(),
             Content::Diff(diff) => (diff.title.clone(), false),
             Content::Welcome => ("Welcome".to_owned(), false),
+            Content::Preview(preview) => {
+                let title = self.docs.get(&preview.doc).map_or("", |d| d.title());
+                (format!("Preview {title}").trim_end().to_owned(), false)
+            }
             Content::Extension(id) => (self.extension_title(id), false),
         }
     }
@@ -2147,5 +2178,101 @@ mod tests {
         let versions = [(id, window.app.docs[&id].buffer.version())];
         window.app.run_code_action(1, &action, &versions);
         assert_eq!(window.text(), "new new one\n2\nthree\n");
+    }
+
+    /// Runs a frame in which a key was pressed or let go, with Ctrl and Shift held.
+    fn press_with_ctrl_shift(window: &mut Window, event: egui::Event) {
+        window.frame();
+        let ctx = window.app.ctx.clone();
+        let input = RawInput {
+            modifiers: egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+            events: vec![event],
+            ..RawInput::default()
+        };
+        drop(ctx.run_ui(input, |ui| window.app.frame(ui)));
+    }
+
+    fn v(pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::V,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+        }
+    }
+
+    /// Whether the active tab is a preview, and once it has been read, its text.
+    fn preview(window: &mut Window) -> Option<String> {
+        window.app.active_preview()?;
+        for _ in 0..500 {
+            window.frame();
+            if let Some(Content::Preview(p)) = window.app.active_tab().map(|t| &t.content)
+                && let Some(text) = p.finished()
+            {
+                return Some(text.to_owned());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the preview was not read");
+    }
+
+    #[test]
+    fn ctrl_shift_v_previews_markdown_and_pastes_elsewhere() {
+        let mut window = Window::new(b"");
+        let file = window.path("a.md");
+        std::fs::write(&file, "# Title\n\nSome *text*").unwrap();
+        let paste = || egui::Event::Paste("pasted".into());
+        let other = window.path("a.txt");
+        window.app.open_path(&other, false);
+        press_with_ctrl_shift(&mut window, paste());
+        press_with_ctrl_shift(&mut window, v(false));
+        assert!(window.text().starts_with("pasted"));
+
+        window.app.open_path(&file, true);
+        press_with_ctrl_shift(&mut window, paste());
+        press_with_ctrl_shift(&mut window, v(false));
+        assert_eq!(preview(&mut window).as_deref(), Some("TitleSome text"));
+        let tabs = &window.app.groups[0].tabs;
+        let titles: Vec<String> = tabs.iter().map(|t| window.app.tab_title(t).0).collect();
+        assert_eq!(titles, ["a.txt", "a.md", "Preview a.md", "b.txt"]);
+
+        // An empty clipboard has nothing to paste, but the key means the same.
+        window.app.run(Cmd::ShowSource);
+        assert_eq!(window.text(), "# Title\n\nSome *text*");
+        press_with_ctrl_shift(&mut window, v(false));
+        assert!(window.app.active_preview().is_some());
+        assert_eq!(window.app.groups[0].tabs.len(), 4, "the same preview");
+    }
+
+    #[test]
+    fn a_preview_follows_its_file() {
+        let mut window = Window::new(b"");
+        let file = window.path("a.md");
+        std::fs::write(&file, "one").unwrap();
+        window.app.open_path(&file, false);
+        window.app.run(Cmd::OpenPreviewAside);
+        assert_eq!((window.app.groups.len(), window.app.active_group), (2, 0));
+        let doc = window.type_into("a.md");
+        window.app.active_group = 1;
+        assert_eq!(preview(&mut window).as_deref(), Some("new one"));
+
+        // The editor is closed without saving, so the preview shows the file again.
+        let source = window.app.groups[0]
+            .tabs
+            .iter()
+            .find(|t| t.doc() == Some(doc));
+        let source = source.unwrap().id;
+        window.app.close_tabs(vec![source]);
+        window.answer(1);
+        window.app.active_group = 1;
+        assert_eq!(preview(&mut window).as_deref(), Some("one"));
+        std::fs::write(&file, "two").unwrap();
+        window.app.docs.get_mut(&doc).unwrap().reload().unwrap();
+        assert_eq!(preview(&mut window).as_deref(), Some("two"));
+
+        let tab = window.app.groups[1].tabs[0].id;
+        window.app.close_tabs(vec![tab]);
+        assert!(!window.app.docs.contains_key(&doc));
     }
 }

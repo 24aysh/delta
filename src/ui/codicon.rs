@@ -38,6 +38,7 @@ pub const LAYOUT_SIDEBAR_LEFT_OFF: char = '\u{ec02}';
 pub const LIGHTBULB: char = '\u{ea61}';
 pub const NEW_FILE: char = '\u{ea7f}';
 pub const NEW_FOLDER: char = '\u{ea80}';
+pub const OPEN_PREVIEW: char = '\u{eb28}';
 pub const PLAY: char = '\u{eb2c}';
 pub const REFERENCES: char = '\u{eb36}';
 pub const REFRESH: char = '\u{eb37}';

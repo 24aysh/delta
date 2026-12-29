@@ -30,6 +30,7 @@ mod marketplace;
 mod menu;
 mod panel;
 mod pictures;
+mod preview;
 mod problems;
 mod python;
 mod quick;

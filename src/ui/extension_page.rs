@@ -552,7 +552,7 @@ fn is_page(tab: &Tab, id: &str) -> bool {
 }
 
 /// How far the keys that were pressed scroll.
-fn scroll_keys(ui: &Ui, focus: Id, page: f32, end: f32) -> f32 {
+pub(super) fn scroll_keys(ui: &Ui, focus: Id, page: f32, end: f32) -> f32 {
     let filter = EventFilter {
         vertical_arrows: true,
         ..Default::default()

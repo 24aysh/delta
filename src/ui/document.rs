@@ -8,6 +8,7 @@ use anyhow::Result;
 use egui::{Mesh, Pos2, Rect, Vec2, pos2, vec2};
 
 use super::inertia::Stretch;
+use super::preview::Preview;
 use super::suggest::Suggest;
 use crate::core::buffer::Buffer;
 use crate::core::diff::{self, Change};
@@ -412,6 +413,8 @@ pub enum Content {
     Text(DocId),
     Diff(Box<DiffView>),
     Welcome,
+    /// The preview of a Markdown file.
+    Preview(Box<Preview>),
     /// The page of an extension, by its id.
     Extension(String),
 }
@@ -429,7 +432,9 @@ impl Tab {
     pub fn doc(&self) -> Option<DocId> {
         match self.content {
             Content::Text(id) => Some(id),
-            Content::Diff(_) | Content::Welcome | Content::Extension(_) => None,
+            Content::Diff(_) | Content::Welcome | Content::Preview(_) | Content::Extension(_) => {
+                None
+            }
         }
     }
 }

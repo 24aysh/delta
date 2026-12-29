@@ -169,6 +169,52 @@ pub struct Markdown {
     layout: Option<Layout>,
 }
 
+/// A text that a worker thread has read. A [`Markdown`] has to stay on its thread, because of what
+/// colors its code.
+pub struct Parsed {
+    id: u64,
+    text: String,
+    spans: Vec<Span>,
+    links: Vec<Box<str>>,
+    blocks: Vec<Block>,
+    nests: Vec<Nest>,
+    cells: Vec<Passage>,
+    names: Vec<(Box<str>, u32)>,
+}
+
+impl Parsed {
+    pub fn new(text: &str) -> Self {
+        let read = Markdown::parse(text);
+        Self {
+            id: read.id,
+            text: read.text,
+            spans: read.spans,
+            links: read.links,
+            blocks: read.blocks,
+            nests: read.nests,
+            cells: read.cells,
+            names: read.names,
+        }
+    }
+}
+
+impl From<Parsed> for Markdown {
+    fn from(read: Parsed) -> Self {
+        Self {
+            id: read.id,
+            text: read.text,
+            spans: read.spans,
+            links: read.links,
+            blocks: read.blocks,
+            nests: read.nests,
+            cells: read.cells,
+            names: read.names,
+            scrolled: Vec::new(),
+            layout: None,
+        }
+    }
+}
+
 fn index(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
@@ -191,6 +237,12 @@ impl Markdown {
             builder.event(event);
         }
         builder.finish()
+    }
+
+    /// All of its text, without what is between the blocks.
+    #[cfg(test)]
+    pub fn plain(&self) -> &str {
+        &self.text
     }
 
     pub fn is_empty(&self) -> bool {
@@ -282,7 +334,7 @@ fn slug(heading: &str) -> String {
         .collect()
 }
 
-fn percent_decode(text: &str) -> String {
+pub(super) fn percent_decode(text: &str) -> String {
     let mut out = Vec::with_capacity(text.len());
     let mut rest = text.as_bytes();
     while let Some((first, tail)) = rest.split_first() {

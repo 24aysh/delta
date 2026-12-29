@@ -81,12 +81,14 @@ impl App {
         let in_terminal = focused.is_some() && focused == terminal;
         let in_editor = focused.is_some() && focused == editor;
         let in_quick = self.quick.is_some();
+        let is_markdown = self.active_markdown().is_some();
         let chords = !in_quick && (!in_terminal || self.settings.terminal_chords);
         let allowed = |when: When, second: bool| match when {
             When::Always => true,
             // Once a chord has begun, the shell is not waiting for its second key.
             When::Workbench => !in_quick && (!in_terminal || second),
             When::Editor => in_editor,
+            When::Markdown => in_editor && is_markdown,
             When::Terminal => in_terminal,
         };
         let keymap = &self.keymap;
@@ -95,19 +97,32 @@ impl App {
         let mut unknown = None;
         let mut swallow_text = false;
         let mut escaped = false;
+        let mut pasted = self.pasted;
         self.ctx.input_mut(|input| {
             // Cut comes without modifiers. Quick presses are over by the end of the frame.
-            let is_shift = |event: &Event| {
-                matches!(
-                    event,
-                    Event::Key {
-                        key: Key::ShiftLeft | Key::ShiftRight,
-                        ..
-                    }
-                )
+            let has = |keys: [Key; 2]| {
+                let mut events = input.events.iter();
+                events.any(|e| matches!(e, Event::Key { key, .. } if keys.contains(key)))
             };
-            let shift = input.modifiers.shift || input.events.iter().any(is_shift);
+            let shift = input.modifiers.shift || has([Key::ShiftLeft, Key::ShiftRight]);
+            let ctrl = input.modifiers.ctrl || has([Key::ControlLeft, Key::ControlRight]);
             input.events.retain(|event| {
+                // With nothing to paste there is no event for pressing Ctrl+Shift+V, only for
+                // letting it go.
+                let is_unheard = matches!(
+                    event,
+                    Event::Key { key: Key::V, pressed: false, modifiers, .. }
+                        if modifiers.ctrl && modifiers.shift && !pasted && chord.is_none()
+                );
+                match event {
+                    Event::Paste(_) => pasted = true,
+                    Event::Key {
+                        key: Key::V,
+                        pressed: false,
+                        ..
+                    } => pasted = false,
+                    _ => {}
+                }
                 let (key, physical, mods) = match event {
                     Event::Key {
                         key,
@@ -121,6 +136,11 @@ impl App {
                     Event::Cut if chord.is_some() => (Key::X, None, Modifiers::CTRL),
                     Event::Cut if shift => (Key::X, None, Modifiers::CTRL | Modifiers::SHIFT),
                     Event::Paste(_) if chord.is_some() => (Key::V, None, Modifiers::CTRL),
+                    // Elsewhere this pastes too.
+                    Event::Paste(_) if ctrl && shift => {
+                        (Key::V, None, Modifiers::CTRL | Modifiers::SHIFT)
+                    }
+                    _ if is_unheard => (Key::V, None, Modifiers::CTRL | Modifiers::SHIFT),
                     Event::Text(_) if swallow_text => {
                         swallow_text = false;
                         return false;
@@ -158,7 +178,7 @@ impl App {
                 }
             });
         });
-        self.chord = chord;
+        (self.chord, self.pasted) = (chord, pasted);
         if let Some((first, second)) = unknown {
             let (first, second) = (first.label(), second.label());
             self.note(format!(
@@ -199,6 +219,8 @@ impl App {
             | Cmd::EditorToPreviousGroup
             | Cmd::AllEditors => self.active_tab().is_some(),
             Cmd::SelectAllMatches => self.find.open,
+            Cmd::OpenPreview | Cmd::OpenPreviewAside => self.active_markdown().is_some(),
+            Cmd::ShowSource => self.active_preview().is_some(),
             Cmd::NextSearchResult | Cmd::PreviousSearchResult => self.search.hits() > 0,
             Cmd::CloseFolder
             | Cmd::NewExplorerFile
@@ -631,6 +653,13 @@ impl App {
                     group.activate((group.active + step) % n);
                     self.focus_editor();
                     self.reveal_active_in_explorer();
+                }
+            }
+            Cmd::OpenPreview => self.open_preview(false),
+            Cmd::OpenPreviewAside => self.open_preview(true),
+            Cmd::ShowSource => {
+                if let Some(doc) = self.active_preview() {
+                    self.show_doc(doc, false);
                 }
             }
             Cmd::ToggleWordWrap => {

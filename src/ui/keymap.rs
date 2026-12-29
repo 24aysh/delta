@@ -15,6 +15,8 @@ pub enum When {
     Workbench,
     /// Only while a text editor has the keyboard.
     Editor,
+    /// Only while the editor of a Markdown file has the keyboard.
+    Markdown,
     /// Only while a terminal has the keyboard.
     Terminal,
 }
@@ -244,6 +246,9 @@ impl Keymap {
             let when = match text("when") {
                 Some(when) if when.contains("!terminalFocus") => When::Workbench,
                 Some(when) if when.contains("terminalFocus") => When::Terminal,
+                Some(when) if when.contains("editorLangId") && when.contains("markdown") => {
+                    When::Markdown
+                }
                 Some(when) if when.contains("editorTextFocus") || when.contains("editorFocus") => {
                     When::Editor
                 }
@@ -315,6 +320,7 @@ impl Keymap {
                 When::Always => "",
                 When::Workbench => r#", "when": "!terminalFocus""#,
                 When::Editor => r#", "when": "editorTextFocus""#,
+                When::Markdown => r#", "when": "editorLangId == 'markdown'""#,
                 When::Terminal => r#", "when": "terminalFocus""#,
             };
             let key = Value::from(binding.code());
@@ -367,8 +373,8 @@ mod tests {
     #[test]
     fn defaults_do_not_clash() {
         let overlap = |a: When, b: When| match (a, b) {
-            (When::Terminal, When::Workbench | When::Editor)
-            | (When::Workbench | When::Editor, When::Terminal) => false,
+            (When::Terminal, When::Workbench | When::Editor | When::Markdown)
+            | (When::Workbench | When::Editor | When::Markdown, When::Terminal) => false,
             // The terminal gets its own meaning of a key that works everywhere else.
             (When::Terminal, When::Always) | (When::Always, When::Terminal) => false,
             _ => true,

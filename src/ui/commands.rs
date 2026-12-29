@@ -191,6 +191,9 @@ commands! {
     RecentEditor "workbench.action.quickOpenPreviousRecentlyUsedEditorInGroup" "View: Open Previous Recently Used Editor in Group" [CTRL Tab Always];
     OldestEditor "workbench.action.quickOpenLeastRecentlyUsedEditorInGroup" "View: Open Least Recently Used Editor in Group" [CTRL_SHIFT Tab Always];
     AllEditors "workbench.action.showAllEditors" "View: Show All Editors" [K CTRL P Always];
+    OpenPreview "markdown.showPreview" "Markdown: Open Preview" [CTRL_SHIFT V Markdown];
+    OpenPreviewAside "markdown.showPreviewToSide" "Markdown: Open Preview to the Side" [K NONE V Markdown];
+    ShowSource "markdown.showSource" "Markdown: Show Source";
     ToggleWordWrap "editor.action.toggleWordWrap" "View: Toggle Word Wrap" [ALT Z Workbench];
     ToggleMinimap "editor.action.toggleMinimap" "View: Toggle Minimap";
     ZoomIn "workbench.action.zoomIn" "View: Zoom In" [CTRL Equals Always] [CTRL Plus Always] [CTRL_SHIFT Equals Always];

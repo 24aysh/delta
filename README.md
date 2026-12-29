@@ -53,6 +53,8 @@ Studio Installer.
   minimap, split editors, tabs with preview, auto save. Files that were open come back.
 - **Word wrap:** `Alt+Z` or View > Word Wrap. Long lines then continue on the next row, below their
   indentation. It is the setting `editor.wordWrap`, so it stays on until you turn it off.
+- **Markdown preview:** `Ctrl+Shift+V`, or `Ctrl+K V` to have it beside the text, where it follows
+  what you type. Pictures are not shown, only their description.
 - **Scrolling** with a touchpad (Wayland) glides on after a flick, keeps its direction, and gives way
   a little at the sides of the text. `"editor.inertialScroll": false` turns that off.
 - **Languages:** syntax colors for all common languages. With a language server also completions,
@@ -90,6 +92,7 @@ as `Shift+Alt+F` to format. `Ctrl+K Ctrl+S` shows and changes them all.
 | `Ctrl+Alt+N`, `Ctrl+Alt+M` | Run the file, stop it |
 | `Ctrl+\`, `Ctrl+K Z` | Split the editor, Zen mode |
 | `Alt+Z` | Word wrap |
+| `Ctrl+Shift+V`, `Ctrl+K V` | Preview Markdown, beside the text |
 
 `Ctrl+K Ctrl+F` is different: VS Code formats the selection with it. To change shortcuts by hand,
 run "Preferences: Open Keyboard Shortcuts (JSON)". The file has VS Code's format:
