@@ -14,7 +14,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if (-not $Prefix) {
+$isDefault = -not $Prefix
+if ($isDefault) {
     $Prefix = Join-Path $env:LOCALAPPDATA 'Programs\Delta'
 }
 $Prefix = [IO.Path]::GetFullPath($Prefix)
@@ -111,7 +112,31 @@ function Install-Delta([string] $Program) {
     Write-Host 'It is on the desktop and in the Start menu. New terminals also know it as "delta".'
 }
 
+# Delta can be in another folder, if it was installed with -Prefix. The Start menu knows which one.
+function Find-Delta {
+    if (-not $isDefault -or (Test-Path -LiteralPath $installed)) {
+        return $Prefix
+    }
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($path in Get-Shortcuts) {
+        if (Test-Path -LiteralPath $path) {
+            $target = $shell.CreateShortcut($path).TargetPath
+            if ($target -and (Split-Path -Leaf $target) -eq 'delta.exe' -and (Test-Path -LiteralPath $target)) {
+                return (Split-Path -Parent $target)
+            }
+        }
+    }
+    return $Prefix
+}
+
 function Uninstall-Delta {
+    # These hide the variables of the script, here and in what is called from here.
+    $Prefix = Find-Delta
+    $installed = Join-Path $Prefix 'delta.exe'
+    $wasThere = Test-Path -LiteralPath $installed
+    # Windows does not delete the folder that a program works in, and that may be this one.
+    Set-Location -LiteralPath $HOME
+    [Environment]::CurrentDirectory = $HOME
     if (Test-Path -LiteralPath $installed) {
         try {
             Remove-Item -LiteralPath $installed -Force
@@ -125,11 +150,19 @@ function Uninstall-Delta {
             Remove-Item -LiteralPath $path -Force
         }
     }
+    Edit-UserPath { param($entries) $entries | Where-Object { $_ -ne $Prefix } }
     # Only if there is nothing else in it.
     if ((Test-Path -LiteralPath $Prefix) -and -not (Get-ChildItem -LiteralPath $Prefix -Force)) {
-        Remove-Item -LiteralPath $Prefix
+        try {
+            Remove-Item -LiteralPath $Prefix
+        } catch {
+            Write-Host "The empty folder $Prefix is still in use. You can delete it later."
+        }
     }
-    Edit-UserPath { param($entries) $entries | Where-Object { $_ -ne $Prefix } }
+    if (-not $wasThere) {
+        Write-Host "There was no Delta in $Prefix. If it is in another folder, add -Prefix and that folder."
+        return
+    }
     Write-Host 'Removed Delta. Your settings and extensions are still in these folders:'
     Write-Host "  $(Join-Path $env:APPDATA 'delta')"
     Write-Host "  $(Join-Path $env:LOCALAPPDATA 'delta')"

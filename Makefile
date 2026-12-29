@@ -76,19 +76,26 @@ else
 PREFIX ?= $(HOME)/.local
 BIN    := dist/delta
 
+# The folder can be set with CARGO_TARGET_DIR or in Cargo's own settings, hence the question.
 build:
 	$(CARGO) build --release --locked --bin delta
 	@mkdir -p dist
-	@install -m 755 target/release/delta $(BIN).new && mv -f $(BIN).new $(BIN)
+	@target=$$($(CARGO) metadata --format-version 1 --no-deps --locked \
+		| sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p') \
+		&& install -m 755 "$$target/release/delta" $(BIN).new && mv -f $(BIN).new $(BIN)
 	@echo "Built $(BIN) ($$(du -h $(BIN) | cut -f1))"
 
 run: build
 	./$(BIN) $(ARGS)
 
+# The menu entry gets the full path: not every desktop has ~/.local/bin in its PATH.
 install: build
 	install -Dm 755 $(BIN) "$(DESTDIR)$(PREFIX)/bin/delta"
 	install -Dm 644 assets/delta.svg "$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/delta.svg"
 	install -Dm 644 assets/delta.desktop "$(DESTDIR)$(PREFIX)/share/applications/delta.desktop"
+	@PROGRAM="$(PREFIX)/bin/delta" awk 'BEGIN { program = ENVIRON["PROGRAM"] } \
+		/^Exec=/ && program ~ /^\// { print "Exec=\"" program "\" %F"; next } { print }' \
+		assets/delta.desktop > "$(DESTDIR)$(PREFIX)/share/applications/delta.desktop"
 
 uninstall:
 	rm -f "$(DESTDIR)$(PREFIX)/bin/delta"
