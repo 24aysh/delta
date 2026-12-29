@@ -43,5 +43,7 @@ mod terminal_view;
 mod theme;
 mod themes;
 mod toasts;
+mod window;
 
 pub use app::{App, Launch};
+pub use window::open as open_window;

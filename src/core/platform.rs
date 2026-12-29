@@ -38,6 +38,13 @@ pub const REVEAL: &str = if cfg!(windows) {
     "Reveal in File Manager"
 };
 
+/// Whether Wayland shows the windows, by the rules of winit, which opens them.
+pub fn is_wayland() -> bool {
+    let is_set = |name| std::env::var(name).is_ok_and(|value| !value.is_empty());
+    cfg!(all(unix, not(target_os = "macos")))
+        && (is_set("WAYLAND_DISPLAY") || is_set("WAYLAND_SOCKET"))
+}
+
 // ----- paths ------------------------------------------------------------------------------------
 
 /// The absolute path with all links resolved, in the form that people and programs expect.

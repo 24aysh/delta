@@ -35,7 +35,7 @@ use super::snippets::Snippets;
 use super::terminal::Look;
 use super::theme::{self, Theme};
 use super::toasts::{Severity, Toasts};
-use super::{chrome, draw, fonts};
+use super::{chrome, draw, fonts, window};
 use crate::core::buffer::{Eol, Selection};
 use crate::core::editing::Indent;
 use crate::core::files;
@@ -1899,8 +1899,9 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.frame(ui);
+        window::ask_for_next_frame(frame);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

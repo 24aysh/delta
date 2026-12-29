@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use delta_editor::core::platform;
 use delta_editor::core::settings::{Paths, Settings};
-use delta_editor::ui::{App, Launch};
+use delta_editor::ui::{App, Launch, open_window};
 
 const HELP: &str = "\
 Delta, a native code editor
@@ -142,7 +142,7 @@ fn main() -> ExitCode {
             .with_decorations(settings.native_title_bar),
         ..Default::default()
     };
-    let result = eframe::run_native(
+    let result = open_window(
         "Delta",
         options,
         Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, launch)))),

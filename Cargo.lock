@@ -877,6 +877,7 @@ dependencies = [
  "unicode-width",
  "ureq",
  "webbrowser",
+ "winit",
  "winresource",
  "zip",
 ]

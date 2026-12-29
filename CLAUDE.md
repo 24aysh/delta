@@ -49,7 +49,8 @@ in Windows PowerShell 5.1: plain ASCII, no `&&`, no `?:`.
   `servers.rs` is the table of known servers.
 - `src/ui/`: the application. `app.rs` has the state, the frame loop and the messages from worker
   threads; `run.rs` carries out commands; `commands.rs` is the table of commands with their default
-  keys; `editors.rs` and `editor_view.rs` are the editor; `terminal.rs` and `terminal_view.rs` the
+  keys; `window.rs` runs the event loop and never waits for the screen on Wayland;
+  `editors.rs` and `editor_view.rs` are the editor; `terminal.rs` and `terminal_view.rs` the
   terminal. The first line of each file says what it is for.
 - `examples/perf.rs`: `make bench`.
 - `assets/`: fonts, icons, themes, snippets and the logo, compiled into the program. `delta.svg` is
