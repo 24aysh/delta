@@ -4,7 +4,7 @@ CARGO ?= cargo
 ARGS  ?=
 
 .DEFAULT_GOAL := build
-.PHONY: build run dev test bench lint fmt check install uninstall package clean help
+.PHONY: build run dev test bench lint fmt check install update uninstall package clean help
 
 build: ## Compile the release binary into dist
 run: ## Build and start it; pass a folder with ARGS="path"
@@ -15,6 +15,7 @@ lint: ## Check formatting and run clippy
 fmt: ## Format the code
 check: ## Everything that has to pass before a change is done
 install: ## Install for this user with a menu entry; PREFIX="path" for another place
+update: ## Get the newest version from GitHub and install it
 uninstall: ## Remove what `make install` added
 package: ## Pack the downloads for the website; on Linux, needs Docker
 clean: ## Delete build output
@@ -37,6 +38,12 @@ fmt:
 	$(CARGO) fmt
 
 check: lint test
+
+# A make of its own for the second step, because the first one may bring a newer Makefile. Without
+# --ff-only, git could merge into work of your own, and that would be installed.
+update:
+	git pull --ff-only
+	$(MAKE) install
 
 ifeq ($(OS),Windows_NT)
 
