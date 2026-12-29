@@ -1,0 +1,39 @@
+{
+  "Interface": {
+    "prefix": "interface",
+    "body": [
+      "interface ${1:Name} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Interface"
+  },
+  "Type": {
+    "prefix": "type",
+    "body": "type ${1:Name} = $0;",
+    "description": "Type alias"
+  },
+  "Enum": {
+    "prefix": "enum",
+    "body": [
+      "enum ${1:Name} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Enum"
+  },
+  "Typed function": {
+    "prefix": "tfunction",
+    "body": [
+      "function ${1:name}(${2:param}: ${3:string}): ${4:void} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Function with types"
+  },
+  "Read-only property": {
+    "prefix": "readonly",
+    "body": "readonly ${1:name}: ${2:string};$0",
+    "description": "Read-only property"
+  }
+}

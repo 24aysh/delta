@@ -1,0 +1,124 @@
+{
+  "Function": {
+    "prefix": "fn",
+    "body": [
+      "fn ${1:name}(${2:}) ${3:-> ${4:()} }{",
+      "\t$0",
+      "}"
+    ],
+    "description": "Function"
+  },
+  "Public function": {
+    "prefix": "pfn",
+    "body": [
+      "pub fn ${1:name}(${2:}) ${3:-> ${4:()} }{",
+      "\t$0",
+      "}"
+    ],
+    "description": "Public function"
+  },
+  "Main": {
+    "prefix": "main",
+    "body": [
+      "fn main() {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Main function"
+  },
+  "Struct": {
+    "prefix": "struct",
+    "body": [
+      "#[derive(Debug, Clone)]",
+      "struct ${1:Name} {",
+      "\t${2:field}: ${3:String},$0",
+      "}"
+    ],
+    "description": "struct with derived traits"
+  },
+  "Enum": {
+    "prefix": "enum",
+    "body": [
+      "#[derive(Debug, Clone, Copy, PartialEq, Eq)]",
+      "enum ${1:Name} {",
+      "\t${2:Variant},$0",
+      "}"
+    ],
+    "description": "enum with derived traits"
+  },
+  "Impl": {
+    "prefix": "impl",
+    "body": [
+      "impl ${1:Type} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Methods of a type"
+  },
+  "Impl trait": {
+    "prefix": "implt",
+    "body": [
+      "impl ${1:Trait} for ${2:Type} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Implement a trait for a type"
+  },
+  "Match": {
+    "prefix": "match",
+    "body": [
+      "match ${1:value} {",
+      "\t${2:_} => ${0:{}},",
+      "}"
+    ],
+    "description": "match expression"
+  },
+  "If let": {
+    "prefix": "iflet",
+    "body": [
+      "if let ${1:Some(${2:value})} = ${3:option} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "if let"
+  },
+  "For loop": {
+    "prefix": "for",
+    "body": [
+      "for ${1:item} in ${2:items} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "for loop"
+  },
+  "Print": {
+    "prefix": "pl",
+    "body": "println!(\"${1:{\\}}\"${2:, ${3:value}});$0",
+    "description": "Print a line"
+  },
+  "Test": {
+    "prefix": "test",
+    "body": [
+      "#[test]",
+      "fn ${1:name}() {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Test function"
+  },
+  "Test module": {
+    "prefix": "tests",
+    "body": [
+      "#[cfg(test)]",
+      "mod tests {",
+      "\tuse super::*;",
+      "",
+      "\t#[test]",
+      "\tfn ${1:name}() {",
+      "\t\t$0",
+      "\t}",
+      "}"
+    ],
+    "description": "Module for unit tests"
+  }
+}

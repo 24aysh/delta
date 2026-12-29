@@ -1,0 +1,13 @@
+# Delta starts zsh with ZDOTDIR on this folder, to be asked once more after the user's files.
+# See src/core/prompt.rs.
+__delta_dir=$ZDOTDIR
+if [[ -n ${DELTA_ZDOTDIR-} ]]; then
+  export ZDOTDIR=$DELTA_ZDOTDIR
+else
+  unset ZDOTDIR
+fi
+unset DELTA_ZDOTDIR
+[[ ! -r ${ZDOTDIR:-$HOME}/.zshenv ]] || . "${ZDOTDIR:-$HOME}/.zshenv"
+# The user's file may have moved the folder.
+__delta_own=${ZDOTDIR-}
+ZDOTDIR=$__delta_dir

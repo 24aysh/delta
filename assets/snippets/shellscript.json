@@ -1,0 +1,70 @@
+{
+  "Script": {
+    "prefix": "bash",
+    "body": [
+      "#!/usr/bin/env bash",
+      "set -euo pipefail",
+      "",
+      "$0"
+    ],
+    "description": "Start of a careful script"
+  },
+  "If": {
+    "prefix": "if",
+    "body": [
+      "if [[ ${1:condition} ]]; then",
+      "\t$0",
+      "fi"
+    ],
+    "description": "if statement"
+  },
+  "If file exists": {
+    "prefix": "iff",
+    "body": [
+      "if [[ -f \"${1:file}\" ]]; then",
+      "\t$0",
+      "fi"
+    ],
+    "description": "Test for a file"
+  },
+  "For loop": {
+    "prefix": "for",
+    "body": [
+      "for ${1:item} in ${2:items}; do",
+      "\t$0",
+      "done"
+    ],
+    "description": "Loop over words"
+  },
+  "While read": {
+    "prefix": "while",
+    "body": [
+      "while IFS= read -r ${1:line}; do",
+      "\t$0",
+      "done < \"${2:file}\""
+    ],
+    "description": "Read a file line by line"
+  },
+  "Case": {
+    "prefix": "case",
+    "body": [
+      "case \"${1:value}\" in",
+      "\t${2:pattern})",
+      "\t\t$0",
+      "\t\t;;",
+      "\t*)",
+      "\t\t;;",
+      "esac"
+    ],
+    "description": "case statement"
+  },
+  "Function": {
+    "prefix": "function",
+    "body": [
+      "${1:name}() {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Function"
+  }
+}

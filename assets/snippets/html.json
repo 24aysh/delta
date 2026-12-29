@@ -1,0 +1,84 @@
+{
+  "Page": {
+    "prefix": "html",
+    "body": [
+      "<!DOCTYPE html>",
+      "<html lang=\"${1:en}\">",
+      "<head>",
+      "\t<meta charset=\"UTF-8\">",
+      "\t<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">",
+      "\t<title>${2:Document}</title>",
+      "</head>",
+      "<body>",
+      "\t$0",
+      "</body>",
+      "</html>"
+    ],
+    "description": "A page to start from"
+  },
+  "Page (short)": {
+    "prefix": "!",
+    "body": [
+      "<!DOCTYPE html>",
+      "<html lang=\"${1:en}\">",
+      "<head>",
+      "\t<meta charset=\"UTF-8\">",
+      "\t<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">",
+      "\t<title>${2:Document}</title>",
+      "</head>",
+      "<body>",
+      "\t$0",
+      "</body>",
+      "</html>"
+    ],
+    "description": "A page to start from"
+  },
+  "Block": {
+    "prefix": "div",
+    "body": [
+      "<div${1: class=\"${2:name}\"}>",
+      "\t$0",
+      "</div>"
+    ],
+    "description": "div element"
+  },
+  "Link": {
+    "prefix": "a",
+    "body": "<a href=\"${1:#}\">${2:text}</a>$0",
+    "description": "Link"
+  },
+  "Image": {
+    "prefix": "img",
+    "body": "<img src=\"${1:image.png}\" alt=\"${2:description}\">$0",
+    "description": "Picture"
+  },
+  "Script": {
+    "prefix": "script",
+    "body": "<script src=\"${1:script.js}\"></script>$0",
+    "description": "Script file"
+  },
+  "Style sheet": {
+    "prefix": "link",
+    "body": "<link rel=\"stylesheet\" href=\"${1:style.css}\">$0",
+    "description": "Style sheet file"
+  },
+  "List": {
+    "prefix": "ul",
+    "body": [
+      "<ul>",
+      "\t<li>$0</li>",
+      "</ul>"
+    ],
+    "description": "List with one item"
+  },
+  "Button": {
+    "prefix": "button",
+    "body": "<button type=\"${1|button,submit,reset|}\">${2:text}</button>$0",
+    "description": "Button"
+  },
+  "Input": {
+    "prefix": "input",
+    "body": "<input type=\"${1|text,number,email,password,checkbox,radio,date,file|}\" name=\"${2:name}\">$0",
+    "description": "Input field"
+  }
+}

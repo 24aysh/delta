@@ -1,0 +1,38 @@
+Delta includes the following works of others.
+
+Color themes            assets/themes          see assets/themes/NOTICE
+Codicons                assets/fonts/codicon.ttf
+                        Copyright (c) Microsoft Corporation, CC BY 4.0
+                        https://github.com/microsoft/vscode-codicons
+                        License: assets/fonts/codicon-LICENSE.txt
+Seti UI icons           assets/fonts/seti.ttf, assets/icons/seti.json
+                        Copyright (c) 2014 Jesse Weed, MIT License
+                        https://github.com/jesseweed/seti-ui
+                        as packaged in Visual Studio Code, Copyright (c) Microsoft Corporation, MIT License
+Lilex                   SIL Open Font License 1.1, assets/fonts/Lilex-OFL.txt
+                        https://github.com/mishamyrt/Lilex
+JetBrains Mono          SIL Open Font License 1.1, assets/fonts/JetBrainsMono-OFL.txt
+                        https://github.com/JetBrains/JetBrainsMono
+Cascadia Mono           SIL Open Font License 1.1, assets/fonts/CascadiaMono-OFL.txt
+                        https://github.com/microsoft/cascadia-code
+Inter                   SIL Open Font License 1.1, assets/fonts/Inter-OFL.txt
+                        https://github.com/rsms/inter
+
+The MIT License, for the works above that name it:
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction,
+including without limitation the rights to use, copy, modify, merge, publish, distribute,
+sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial
+portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES
+OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Extensions that you install in Delta come from https://open-vsx.org and have licenses of their own.

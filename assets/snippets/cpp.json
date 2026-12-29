@@ -1,0 +1,100 @@
+{
+  "Range for": {
+    "prefix": "forin",
+    "body": [
+      "for (${1:const auto&} ${2:item} : ${3:items}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Loop over the items of a container"
+  },
+  "Print": {
+    "prefix": "cout",
+    "body": "std::cout << ${1:value} << \"\\\\n\";$0",
+    "description": "Write to standard output"
+  },
+  "Read": {
+    "prefix": "cin",
+    "body": "std::cin >> ${1:value};$0",
+    "description": "Read from standard input"
+  },
+  "Class": {
+    "prefix": "class",
+    "body": [
+      "class ${1:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}} {",
+      "public:",
+      "\t$1(${2:});",
+      "\t~$1();",
+      "",
+      "private:",
+      "\t$0",
+      "};"
+    ],
+    "description": "Class with constructor and destructor"
+  },
+  "Namespace": {
+    "prefix": "namespace",
+    "body": [
+      "namespace ${1:name} {",
+      "",
+      "$0",
+      "",
+      "}  // namespace $1"
+    ],
+    "description": "Named namespace"
+  },
+  "Try, catch": {
+    "prefix": "try",
+    "body": [
+      "try {",
+      "\t$0",
+      "} catch (const ${1:std::exception}& ${2:e}) {",
+      "\t${3:throw;}",
+      "}"
+    ],
+    "description": "Handle an exception"
+  },
+  "Lambda": {
+    "prefix": "lambda",
+    "body": [
+      "[${1:&}](${2:}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Lambda expression"
+  },
+  "Template": {
+    "prefix": "template",
+    "body": [
+      "template <typename ${1:T}>",
+      "$0"
+    ],
+    "description": "Template parameters"
+  },
+  "Program": {
+    "prefix": "cpp",
+    "body": [
+      "#include <bits/stdc++.h>",
+      "using namespace std;",
+      "",
+      "int main() {",
+      "\tios::sync_with_stdio(false);",
+      "\tcin.tie(nullptr);",
+      "",
+      "\t$0",
+      "\treturn 0;",
+      "}"
+    ],
+    "description": "A small program to start from"
+  },
+  "Vector": {
+    "prefix": "vec",
+    "body": "std::vector<${1:int}> ${2:values}${3:(${4:n})};$0",
+    "description": "std::vector variable"
+  },
+  "Unique pointer": {
+    "prefix": "uptr",
+    "body": "auto ${1:name} = std::make_unique<${2:Type}>(${3:});$0",
+    "description": "std::make_unique"
+  }
+}

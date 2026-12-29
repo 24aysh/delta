@@ -1,0 +1,157 @@
+{
+  "Log": {
+    "prefix": "log",
+    "body": "console.log($1);$0",
+    "description": "Write to the console"
+  },
+  "Function": {
+    "prefix": "function",
+    "body": [
+      "function ${1:name}(${2:params}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Function"
+  },
+  "Arrow function": {
+    "prefix": "af",
+    "body": [
+      "const ${1:name} = (${2:params}) => {",
+      "\t$0",
+      "};"
+    ],
+    "description": "Arrow function in a constant"
+  },
+  "For loop": {
+    "prefix": "for",
+    "body": [
+      "for (let ${1:i} = 0; $1 < ${2:items}.length; $1++) {",
+      "\tconst ${3:item} = $2[$1];",
+      "\t$0",
+      "}"
+    ],
+    "description": "Counting loop"
+  },
+  "For of": {
+    "prefix": "forof",
+    "body": [
+      "for (const ${1:item} of ${2:items}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Loop over the items of something"
+  },
+  "For in": {
+    "prefix": "forin",
+    "body": [
+      "for (const ${1:key} in ${2:object}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Loop over the keys of an object"
+  },
+  "For each": {
+    "prefix": "foreach",
+    "body": [
+      "${1:items}.forEach((${2:item}) => {",
+      "\t$0",
+      "});"
+    ],
+    "description": "Call a function for every item"
+  },
+  "While loop": {
+    "prefix": "while",
+    "body": [
+      "while (${1:condition}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "while loop"
+  },
+  "If": {
+    "prefix": "if",
+    "body": [
+      "if (${1:condition}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "if statement"
+  },
+  "If, else": {
+    "prefix": "ifelse",
+    "body": [
+      "if (${1:condition}) {",
+      "\t$2",
+      "} else {",
+      "\t$0",
+      "}"
+    ],
+    "description": "if statement with an else branch"
+  },
+  "Switch": {
+    "prefix": "switch",
+    "body": [
+      "switch (${1:key}) {",
+      "\tcase ${2:value}:",
+      "\t\t$0",
+      "\t\tbreak;",
+      "\tdefault:",
+      "\t\tbreak;",
+      "}"
+    ],
+    "description": "switch statement"
+  },
+  "Try, catch": {
+    "prefix": "trycatch",
+    "body": [
+      "try {",
+      "\t$0",
+      "} catch (${1:error}) {",
+      "\t${2:console.error($1);}",
+      "}"
+    ],
+    "description": "Handle an exception"
+  },
+  "Import": {
+    "prefix": "import",
+    "body": "import { ${2:name} } from \"${1:module}\";$0",
+    "description": "Import from a module"
+  },
+  "Class": {
+    "prefix": "class",
+    "body": [
+      "class ${1:Name} {",
+      "\tconstructor(${2:params}) {",
+      "\t\t$0",
+      "\t}",
+      "}"
+    ],
+    "description": "Class with a constructor"
+  },
+  "Timeout": {
+    "prefix": "settimeout",
+    "body": [
+      "setTimeout(() => {",
+      "\t$0",
+      "}, ${1:1000});"
+    ],
+    "description": "Run something later"
+  },
+  "Promise": {
+    "prefix": "promise",
+    "body": [
+      "new Promise((resolve, reject) => {",
+      "\t$0",
+      "})"
+    ],
+    "description": "New promise"
+  },
+  "Fetch": {
+    "prefix": "fetch",
+    "body": [
+      "const response = await fetch(${1:url});",
+      "const ${2:data} = await response.json();$0"
+    ],
+    "description": "Load JSON from a URL"
+  }
+}

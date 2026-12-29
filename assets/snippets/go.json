@@ -1,0 +1,96 @@
+{
+  "Main": {
+    "prefix": "main",
+    "body": [
+      "package main",
+      "",
+      "import \"fmt\"",
+      "",
+      "func main() {",
+      "\t${0:fmt.Println(\"hello\")}",
+      "}"
+    ],
+    "description": "Program with a main function"
+  },
+  "Function": {
+    "prefix": "func",
+    "body": [
+      "func ${1:name}(${2:}) ${3:error }{",
+      "\t$0",
+      "}"
+    ],
+    "description": "Function"
+  },
+  "Method": {
+    "prefix": "meth",
+    "body": [
+      "func (${1:r} ${2:*Type}) ${3:Name}(${4:}) ${5:error }{",
+      "\t$0",
+      "}"
+    ],
+    "description": "Method of a type"
+  },
+  "If error": {
+    "prefix": "iferr",
+    "body": [
+      "if err != nil {",
+      "\treturn ${1:err}",
+      "}$0"
+    ],
+    "description": "Return an error"
+  },
+  "For range": {
+    "prefix": "forr",
+    "body": [
+      "for ${1:_}, ${2:v} := range ${3:items} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Loop over a slice, map or channel"
+  },
+  "For loop": {
+    "prefix": "for",
+    "body": [
+      "for ${1:i} := 0; $1 < ${2:n}; $1++ {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Counting loop"
+  },
+  "Struct": {
+    "prefix": "struct",
+    "body": [
+      "type ${1:Name} struct {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Struct type"
+  },
+  "Interface": {
+    "prefix": "interface",
+    "body": [
+      "type ${1:Name} interface {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Interface type"
+  },
+  "Goroutine": {
+    "prefix": "go",
+    "body": [
+      "go func(${1:}) {",
+      "\t$0",
+      "}(${2:})"
+    ],
+    "description": "Start a goroutine"
+  },
+  "Test": {
+    "prefix": "test",
+    "body": [
+      "func Test${1:Name}(t *testing.T) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Test function"
+  }
+}

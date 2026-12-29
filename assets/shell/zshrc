@@ -1,0 +1,13 @@
+if [[ -n $__delta_own ]]; then
+  export ZDOTDIR=$__delta_own
+else
+  unset ZDOTDIR
+fi
+# The files of the system may have put the history next to this file.
+[[ ${HISTFILE-} != $__delta_dir/* ]] || HISTFILE=${ZDOTDIR:-$HOME}/${HISTFILE#$__delta_dir/}
+unset __delta_dir __delta_own
+[[ ! -r ${ZDOTDIR:-$HOME}/.zshrc ]] || . "${ZDOTDIR:-$HOME}/.zshrc"
+# Root keeps the sign that warns.
+if [[ $PROMPT == '%m%# ' && $EUID != 0 ]]; then
+  PROMPT='%F{cyan}%1~%f → '
+fi

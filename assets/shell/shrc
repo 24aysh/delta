@@ -1,0 +1,16 @@
+# Delta starts sh with ENV on this file. See src/core/prompt.rs.
+if [ -n "${DELTA_ENV-}" ]; then
+  ENV=$DELTA_ENV
+  unset DELTA_ENV
+  eval "__delta_own=\"$ENV\""
+  [ ! -r "$__delta_own" ] || . "$__delta_own"
+  unset __delta_own
+else
+  unset ENV
+fi
+if [ "$(id -u)" != 0 ]; then
+  case $PS1 in
+    '\s-\v\$ ' | '\s-\$ ') PS1='\[\e[36m\]\W\[\e[0m\] → ' ;;
+    '$ ') PS1="$(printf '\033[36m')"'${PWD##/*/}'"$(printf '\033[0m')"' → ' ;;
+  esac
+fi

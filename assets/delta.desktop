@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Delta
+GenericName=Code Editor
+Comment=Native code editor
+Exec=delta %F
+Icon=delta
+Terminal=false
+Categories=Development;IDE;TextEditor;
+MimeType=text/plain;inode/directory;
+StartupWMClass=delta
