@@ -2,10 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -630,8 +631,29 @@ impl Paths {
         }
     }
 
-    pub fn read_settings(&self) -> String {
-        fs::read_to_string(&self.settings).unwrap_or_default()
+    /// The text of `settings.json`, which is empty if there is no such file.
+    pub fn read_settings(&self) -> Result<String> {
+        match fs::read_to_string(&self.settings) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => bail!(
+                "{} is not used because it has characters that are not UTF-8. Save it as UTF-8 \
+                 with another program.",
+                self.settings.display()
+            ),
+            text => text.with_context(|| format!("could not read {}", self.settings.display())),
+        }
+    }
+
+    /// The text to change a setting in. A file that cannot be read is an error: writing it anew
+    /// would throw away what the user has in it.
+    pub fn settings_to_edit(&self) -> Result<String> {
+        let text = self.read_settings()?;
+        // The commented template shows what else there is.
+        Ok(if text.trim().is_empty() {
+            template()
+        } else {
+            text
+        })
     }
 
     pub fn write_settings(&self, text: &str) -> Result<()> {

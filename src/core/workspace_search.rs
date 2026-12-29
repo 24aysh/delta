@@ -148,12 +148,17 @@ pub fn replace_text(
 ) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
     let mut count = 0;
+    let template = query.template(regex, replacement);
     for line in text.split_inclusive('\n') {
         let body = line.trim_end_matches(['\n', '\r']);
         let mut last = 0;
-        for m in regex.find_iter(body).filter(|m| !m.is_empty()) {
+        for captures in regex.captures_iter(body) {
+            let m = captures.get_match();
+            if m.is_empty() {
+                continue;
+            }
             out.push_str(&body[last..m.start()]);
-            out.push_str(&query.expand(regex, m.as_str(), replacement));
+            captures.expand(&template, &mut out);
             last = m.end();
             count += 1;
         }
@@ -240,5 +245,14 @@ mod tests {
         let regex = query.compile().unwrap().unwrap();
         let (text, n) = replace_text(&query, &regex, "a b\r\na\n", "$1");
         assert_eq!((text.as_str(), n), ("$1 b\r\n$1\n", 2));
+
+        let query = Query {
+            text: r"(\w+)_id".into(),
+            regex: true,
+            ..Default::default()
+        };
+        let regex = query.compile().unwrap().unwrap();
+        let (text, n) = replace_text(&query, &regex, "let user_id = order_id;\n", "$1Id");
+        assert_eq!((text.as_str(), n), ("let userId = orderId;\n", 2));
     }
 }

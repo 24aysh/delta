@@ -243,13 +243,13 @@ impl App {
         if let Some(answer) = answer {
             self.dialog = None;
             ui.data_mut(|d| d.remove::<Choice>(choice));
-            if answer != last || matches!(dialog, Dialog::About) {
+            if answer != last || matches!(dialog, Dialog::About | Dialog::Overwrite(_)) {
                 self.answer(dialog, answer);
             }
         }
     }
 
-    fn answer(&mut self, dialog: Dialog, button: usize) {
+    pub(super) fn answer(&mut self, dialog: Dialog, button: usize) {
         match dialog {
             Dialog::SaveChanges { docs, then } if button == 0 => self.save_then(docs, then),
             Dialog::SaveChanges { then, .. } => self.proceed(then),
@@ -259,7 +259,11 @@ impl App {
                 }
             }
             Dialog::Overwrite(id) => {
-                if let Some(Err(e)) = self.docs.get_mut(&id).map(|d| d.reload()) {
+                // Whoever does not want to save does not want to quit afterwards either.
+                self.pending_save = None;
+                if button == 1
+                    && let Some(Err(e)) = self.docs.get_mut(&id).map(|d| d.reload())
+                {
                     self.error(format!("{e:#}"));
                 }
             }

@@ -143,6 +143,7 @@ impl Entry {
         };
         let mut manifest = Manifest::parse(&String::from_utf8_lossy(&bytes), None)?;
         let listing = self.listing();
+        check_id(&listing.id, &manifest.id)?;
         manifest.name = listing.name;
         manifest.description = listing.description;
         Ok(manifest)
@@ -264,6 +265,16 @@ pub fn download(details: &Details, progress: Progress<'_>, cancel: &AtomicBool) 
     let bytes = read(body, MAX_PACKAGE, progress, cancel)?;
     check_sha256(&bytes, hash).with_context(|| format!("The download of {name} was refused"))?;
     Ok(bytes)
+}
+
+/// Whether an extension is the one that Open VSX says it is. The user is asked whether to trust the
+/// listed publisher, so a package must not pass itself off as somebody else's.
+fn check_id(listed: &str, own: &str) -> Result<()> {
+    ensure!(
+        own.eq_ignore_ascii_case(listed),
+        "{listed} calls itself {own}, so it was refused"
+    );
+    Ok(())
 }
 
 fn check_sha256(bytes: &[u8], expected: &str) -> Result<()> {
@@ -559,6 +570,12 @@ mod tests {
             Ok(())
         })?;
         Ok(out)
+    }
+
+    #[test]
+    fn extensions_cannot_pose_as_others() {
+        assert!(check_id("Rust-Lang.rust-analyzer", "rust-lang.rust-analyzer").is_ok());
+        assert!(check_id("evil.theme", "rust-lang.rust-analyzer").is_err());
     }
 
     #[test]

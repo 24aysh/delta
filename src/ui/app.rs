@@ -172,7 +172,8 @@ pub enum Action {
     },
     RenameSymbol(String),
     /// Something that a language server, given by its number, offered to do.
-    Fix(u64, Rc<CodeAction>),
+    /// It belongs to the text of these versions.
+    Fix(u64, Rc<CodeAction>, Rc<[(DocId, u64)]>),
     Stage(Vec<PathBuf>),
     Unstage(Vec<PathBuf>),
     Discard(Vec<PathBuf>),
@@ -302,9 +303,14 @@ impl App {
             o.zoom_with_keyboard = false;
             o.quit_shortcuts.clear();
         });
-        let (settings, problem) = match Settings::parse(&launch.paths.read_settings()) {
+        let settings_text = launch.paths.read_settings();
+        let settings = match &settings_text {
+            Ok(text) => Settings::parse(text).map_err(|e| format!("{e:#}")),
+            Err(e) => Err(format!("{e:#}")),
+        };
+        let (settings, problem) = match settings {
             Ok(settings) => (settings, None),
-            Err(e) => (Settings::default(), Some(format!("{e:#}"))),
+            Err(e) => (Settings::default(), Some(e)),
         };
         let state = State::load(&launch.paths.state);
         let (tx, rx) = channel();
@@ -344,7 +350,7 @@ impl App {
             watcher: None,
             settings_watcher: None,
             settings_changed: None,
-            known_settings: [launch.paths.read_settings(), String::new()],
+            known_settings: [settings_text.unwrap_or_default(), String::new()],
             files_changed: None,
             changed_paths: Vec::new(),
             sidebar_visible: true,
@@ -549,8 +555,10 @@ impl App {
     /// Reads `settings.json` again after it was saved.
     pub(super) fn reload_settings(&mut self) {
         let text = self.paths.read_settings();
-        let new = Settings::parse(&text);
-        self.known_settings[0] = text;
+        let new = text
+            .as_deref()
+            .map_or_else(|e| Err(anyhow::anyhow!("{e:#}")), Settings::parse);
+        self.known_settings[0] = text.unwrap_or_default();
         if self.settings_watcher.is_none() {
             // The folder may be new.
             self.watch_settings();
@@ -600,11 +608,10 @@ impl App {
 
     /// Changes one setting in the file, keeping everything else in it.
     pub(super) fn set_setting(&mut self, key: &str, value: serde_json::Value) {
-        let mut text = self.paths.read_settings();
-        if text.trim().is_empty() {
-            // Start from the commented template, which shows what else there is.
-            text = crate::core::settings::template();
-        }
+        let text = match self.paths.settings_to_edit() {
+            Ok(text) => text,
+            Err(e) => return self.error(format!("{e:#}")),
+        };
         let text = crate::core::settings::set_key(&text, key, &value);
         match self.paths.write_settings(&text) {
             Ok(()) => {
@@ -766,7 +773,7 @@ impl App {
 
     fn reread_settings(&mut self) {
         // Files that Delta has written itself are known already.
-        if self.paths.read_settings() != self.known_settings[0] {
+        if self.paths.read_settings().unwrap_or_default() != self.known_settings[0] {
             self.reload_settings();
         }
         if std::fs::read_to_string(&self.paths.keybindings).unwrap_or_default()
@@ -1149,9 +1156,11 @@ impl App {
         let Some(target) = target else { return };
         let (back, forward) = (self.back.clone(), self.forward.clone());
         if self.open_path(&target.path, true)
-            && let Some((_, view)) = self.active_editor()
+            && let Some((doc, view)) = self.active_editor()
         {
-            view.cursors.set(Selection::caret(target.offset));
+            // The text can have become shorter since.
+            let offset = target.offset.min(doc.buffer.len_chars());
+            view.cursors.set(Selection::caret(offset));
             view.reveal(Reveal::Center);
         }
         (self.back, self.forward) = (back, forward);
@@ -1201,6 +1210,7 @@ impl App {
             return false;
         };
         if let Err(e) = doc.save(path) {
+            self.pending_save = None;
             self.error(format!("{e:#}"));
             return false;
         }
@@ -1288,29 +1298,36 @@ impl App {
             self.refresh_index();
             self.refresh_head(id);
             self.saved(id);
-        } else {
-            self.pending_save = None;
         }
     }
 
     /// Continues with what was waiting for a document to be saved.
     pub(super) fn saved(&mut self, id: DocId) {
-        if let Some((mut waiting, then)) = self.pending_save.take() {
+        if let Some((waiting, _)) = &mut self.pending_save {
             waiting.retain(|d| *d != id);
-            if waiting.is_empty() {
-                self.proceed(then);
-            } else {
-                self.pending_save = Some((waiting, then));
-            }
+            self.save_waiting();
         }
     }
 
     pub(super) fn save_then(&mut self, docs: Vec<DocId>, then: Then) {
-        self.pending_save = Some((docs.clone(), then));
-        for id in docs {
-            if self.save_doc(id, false) {
-                self.saved(id);
+        self.pending_save = Some((docs, then));
+        self.save_waiting();
+    }
+
+    /// Saves one document after the other, because each of them can lead to a question. The answer
+    /// continues with [`Self::saved`] or forgets what was waiting.
+    fn save_waiting(&mut self) {
+        while let Some((waiting, _)) = &mut self.pending_save {
+            let Some(id) = waiting.pop() else { break };
+            if self.docs.contains_key(&id) && !self.save_doc(id, false) {
+                return;
             }
+        }
+        match self.pending_save.take() {
+            // A question can stay open for long, so there may be new changes: ask about those.
+            Some((_, Then::CloseTabs(tabs))) => self.close_tabs(tabs),
+            Some((_, then)) => self.leave(then),
+            None => {}
         }
     }
 
@@ -1907,5 +1924,228 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.remember_session();
         self.save_state();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::RawInput;
+
+    use super::*;
+    use crate::core::buffer::Edit;
+    use crate::lsp::{Change, Position, Span, TextEdit};
+
+    /// The application without a window, with two files.
+    struct Window {
+        app: App,
+        dir: tempfile::TempDir,
+    }
+
+    impl Window {
+        fn new(settings: &[u8]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let file = |name: &str, text: &[u8]| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, text).unwrap();
+                path
+            };
+            file("settings.json", settings);
+            let files = [("a.txt", "one\ntwo\nthree\n"), ("b.txt", "other\n")]
+                .map(|(name, text)| (file(name, text.as_bytes()), None));
+            let launch = Launch {
+                folder: None,
+                files: files.into(),
+                fresh: false,
+                paths: Paths::inside(dir.path()),
+            };
+            let mut window = Self {
+                app: App::new(&Context::default(), launch),
+                dir,
+            };
+            window.frame();
+            window
+        }
+
+        fn frame(&mut self) {
+            let ctx = self.app.ctx.clone();
+            drop(ctx.run_ui(RawInput::default(), |ui| self.app.frame(ui)));
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.dir.path().join(name)
+        }
+
+        /// Shows a file and types at its start. Returns its document.
+        fn type_into(&mut self, name: &str) -> DocId {
+            let path = self.path(name);
+            assert!(self.app.open_path(&path, false));
+            let (doc, view) = self.app.active_editor().unwrap();
+            view.cursors.set(Selection::caret(0));
+            view.cursors
+                .apply_edits(&mut doc.buffer, &[Edit::new(0..0, "new ")]);
+            doc.id
+        }
+
+        fn change_on_disk(&mut self, name: &str) {
+            let path = self.path(name);
+            std::fs::write(&path, "theirs\n").unwrap();
+            let later = std::time::SystemTime::now() + Duration::from_secs(5);
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(later).unwrap();
+        }
+
+        fn answer(&mut self, button: usize) {
+            let dialog = self.app.dialog.take().unwrap();
+            self.app.answer(dialog, button);
+        }
+
+        fn text(&mut self) -> String {
+            self.app
+                .active_editor()
+                .unwrap()
+                .0
+                .buffer
+                .rope()
+                .to_string()
+        }
+    }
+
+    #[test]
+    fn a_cancelled_save_also_cancels_quitting() {
+        // Cancel, or load the file from disk.
+        for no in [2, 1] {
+            let mut window = Window::new(b"");
+            let a = window.type_into("a.txt");
+            window.change_on_disk("a.txt");
+            window.app.leave(Then::Quit);
+            window.answer(0);
+            assert!(matches!(window.app.dialog, Some(Dialog::Overwrite(id)) if id == a));
+            window.answer(no);
+            assert!(window.app.pending_save.is_none());
+
+            window.type_into("b.txt");
+            assert!(window.app.save_doc(a, true));
+            window.app.saved(a);
+            assert!(!window.app.quitting);
+        }
+    }
+
+    #[test]
+    fn quitting_asks_again_about_newer_changes() {
+        let mut window = Window::new(b"");
+        let a = window.type_into("a.txt");
+        window.change_on_disk("a.txt");
+        window.app.leave(Then::Quit);
+        window.answer(0);
+        let b = window.type_into("b.txt");
+        window.answer(0);
+        assert!(!window.app.quitting);
+        assert!(
+            matches!(&window.app.dialog, Some(Dialog::SaveChanges { docs, .. }) if *docs == [b])
+        );
+        window.answer(0);
+        assert!(window.app.quitting);
+        assert!(window.app.docs.values().all(|d| !d.is_dirty()));
+        assert!(window.app.docs.contains_key(&a));
+        let saved = std::fs::read_to_string(window.path("b.txt")).unwrap();
+        assert_eq!(saved, "new other\n");
+    }
+
+    #[test]
+    fn every_conflict_is_asked_about() {
+        let mut window = Window::new(b"");
+        for name in ["a.txt", "b.txt"] {
+            window.type_into(name);
+            window.change_on_disk(name);
+        }
+        window.app.leave(Then::Quit);
+        window.answer(0);
+        for _ in 0..2 {
+            assert!(!window.app.quitting);
+            window.answer(0);
+        }
+        assert!(window.app.quitting);
+        for name in ["a.txt", "b.txt"] {
+            let saved = std::fs::read_to_string(window.path(name)).unwrap();
+            assert!(saved.starts_with("new "), "{saved}");
+        }
+    }
+
+    #[test]
+    fn going_back_into_a_shorter_text_is_safe() {
+        let mut window = Window::new(b"");
+        let (a, b) = (window.path("a.txt"), window.path("b.txt"));
+        window.app.open_path(&a, false);
+        let (doc, view) = window.app.active_editor().unwrap();
+        view.cursors.set(Selection::caret(doc.buffer.len_chars()));
+        window.app.push_place();
+        window.app.open_path(&b, false);
+        window.app.open_path(&a, false);
+        let (doc, view) = window.app.active_editor().unwrap();
+        let all = 0..doc.buffer.len_chars();
+        view.cursors
+            .apply_edits(&mut doc.buffer, &[Edit::new(all, "")]);
+        window.app.open_path(&b, false);
+        window.app.travel(true);
+        window.frame();
+        let (doc, view) = window.app.active_editor().unwrap();
+        assert_eq!(doc.path.as_ref(), Some(&a));
+        let at = view.cursors.primary().range();
+        assert_eq!(at, 0..0);
+        view.cursors
+            .apply_edits(&mut doc.buffer, &[Edit::new(at, "x")]);
+        window.frame();
+        assert_eq!(window.text(), "x");
+    }
+
+    #[test]
+    fn unreadable_settings_are_never_replaced() {
+        let settings = b"{\n  // caf\xE9\n  \"editor.fontSize\": 21\n}\n";
+        let mut window = Window::new(settings);
+        assert_eq!(window.app.toasts.errors().count(), 1);
+        window.app.toasts.clear();
+        window.app.set_setting("editor.wordWrap", "on".into());
+        assert_eq!(window.app.toasts.errors().count(), 1);
+        assert_eq!(
+            std::fs::read(window.path("settings.json")).unwrap(),
+            settings
+        );
+
+        std::fs::write(window.path("settings.json"), "{\"editor.fontSize\": 21}").unwrap();
+        window.app.set_setting("editor.wordWrap", "on".into());
+        let text = std::fs::read_to_string(window.path("settings.json")).unwrap();
+        assert!(text.contains("21") && text.contains("wordWrap"), "{text}");
+    }
+
+    #[test]
+    fn fixes_for_an_older_text_are_refused() {
+        let mut window = Window::new(b"");
+        let id = window.type_into("a.txt");
+        let at = |character| Position { line: 1, character };
+        let action = CodeAction {
+            title: "Fix".into(),
+            kind: String::new(),
+            preferred: false,
+            edit: Some(vec![Change::Edit {
+                path: window.path("a.txt"),
+                version: None,
+                edits: vec![TextEdit {
+                    span: Span {
+                        start: at(0),
+                        end: at(3),
+                    },
+                    text: "2".into(),
+                }],
+            }]),
+            command: None,
+            raw: None,
+        };
+        let versions = [(id, window.app.docs[&id].buffer.version())];
+        window.type_into("a.txt");
+        window.app.run_code_action(1, &action, &versions);
+        assert_eq!(window.text(), "new new one\ntwo\nthree\n");
+        let versions = [(id, window.app.docs[&id].buffer.version())];
+        window.app.run_code_action(1, &action, &versions);
+        assert_eq!(window.text(), "new new one\n2\nthree\n");
     }
 }

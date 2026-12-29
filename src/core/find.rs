@@ -47,14 +47,70 @@ impl Query {
         )
     }
 
-    /// Expands `template` for a match, honouring `$1` only in regex mode.
-    pub fn expand(&self, regex: &Regex, matched: &str, template: &str) -> String {
+    /// Turns a replacement that is written like in VS Code into one for [`Captures::expand`]. Only
+    /// regex mode knows `$1`, `$&`, `\\n` and the like.
+    pub fn template(&self, regex: &Regex, replacement: &str) -> String {
         if !self.regex {
-            return template.to_owned();
+            return replacement.replace('$', "$$");
         }
-        let template = template.replace("\\n", "\n").replace("\\t", "\t");
-        regex.replace(matched, template.as_str()).into_owned()
+        let is_group = |name: &str| match name.parse::<usize>() {
+            Ok(number) => number < regex.captures_len(),
+            Err(_) => regex.capture_names().flatten().any(|n| n == name),
+        };
+        let mut out = String::with_capacity(replacement.len() + 8);
+        let mut rest = replacement;
+        while let Some(at) = rest.find(['$', '\\']) {
+            out.push_str(&rest[..at]);
+            let special = &rest[at..];
+            // A group name ends where its number does: "$1Id" is group 1 and then "Id". The crate
+            // would look for a group called "1Id", find none and leave the place empty.
+            let digits = special[1..].bytes().take(2).take_while(u8::is_ascii_digit);
+            let number = (1..=digits.count())
+                .rev()
+                .map(|n| &special[1..=n])
+                .find(|n| is_group(n));
+            let name = special
+                .strip_prefix("${")
+                .and_then(|s| Some(s.split_once('}')?.0))
+                .filter(|name| is_group(name));
+            let length = if let Some(number) = number.filter(|_| special.starts_with('$')) {
+                out.extend(["${", number, "}"]);
+                1 + number.len()
+            } else if let Some(name) = name {
+                out.extend(["${", name, "}"]);
+                3 + name.len()
+            } else {
+                let (text, length) = match special.as_bytes() {
+                    [b'$', b'&', ..] => ("${0}", 2),
+                    [b'$', b'$', ..] => ("$$", 2),
+                    [b'$', ..] => ("$$", 1),
+                    [_, b'n', ..] => ("\n", 2),
+                    [_, b't', ..] => ("\t", 2),
+                    [_, b'\\', ..] => ("\\", 2),
+                    _ => ("\\", 1),
+                };
+                out.push_str(text);
+                length
+            };
+            rest = &special[length..];
+        }
+        out + rest
     }
+}
+
+/// What takes the place of some of the matches in `text`, counted like those of [`find_all`].
+pub fn replacements(regex: &Regex, text: &str, which: Range<usize>, template: &str) -> Vec<String> {
+    let found = regex.captures_iter(text);
+    found
+        .filter(|c| !c.get_match().is_empty())
+        .skip(which.start)
+        .take(which.len())
+        .map(|c| {
+            let mut out = String::new();
+            c.expand(template, &mut out);
+            out
+        })
+        .collect()
 }
 
 /// All non-empty matches in `text` as char ranges.
@@ -114,8 +170,58 @@ mod tests {
             regex: true,
             ..Default::default()
         };
+        assert_eq!(replaced(&query, "a=b", "$2=$1"), ["b=a"]);
+    }
+
+    fn replaced(query: &Query, text: &str, replacement: &str) -> Vec<String> {
         let regex = query.compile().unwrap().unwrap();
-        assert_eq!(query.expand(&regex, "a=b", "$2=$1"), "b=a");
+        let template = query.template(&regex, replacement);
+        replacements(&regex, text, 0..MAX_MATCHES, &template)
+    }
+
+    #[test]
+    fn replacements_are_written_like_in_vs_code() {
+        let mut query = Query {
+            text: r"(\w+)_(?<what>id)".into(),
+            regex: true,
+            ..Default::default()
+        };
+        for (replacement, result) in [
+            ("$1Id", "userId"),
+            ("$1_$2x", "user_idx"),
+            ("${1}Id", "userId"),
+            ("${what}", "id"),
+            ("[$&] [$0]", "[user_id] [user_id]"),
+            ("$12", "user2"),
+            ("$7 $x ${no} $", "$7 $x ${no} $"),
+            ("$$1", "$1"),
+            (r"$1\n\t\\n\w\", "user\n\t\\n\\w\\"),
+            ("é$1é", "éuseré"),
+        ] {
+            assert_eq!(
+                replaced(&query, "user_id", replacement),
+                [result],
+                "{replacement}"
+            );
+        }
+        query.regex = false;
+        query.text = "a".into();
+        assert_eq!(replaced(&query, "a", r"$1$&\n"), [r"$1$&\n"]);
+    }
+
+    #[test]
+    fn replacing_sees_the_text_around_a_match() {
+        let query = Query {
+            text: r"\B(c)at".into(),
+            regex: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            replaced(&query, "cat concat bobcat", "$1ut"),
+            ["cut", "cut"]
+        );
+        let regex = query.compile().unwrap().unwrap();
+        assert_eq!(replacements(&regex, "xcat ycat", 1..2, "${1}"), ["c"]);
     }
 
     #[test]

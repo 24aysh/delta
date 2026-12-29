@@ -109,6 +109,8 @@ pub enum Change {
     /// The edits are sorted, do not overlap, and all refer to the text before the first of them.
     Edit {
         path: PathBuf,
+        /// The version of the text that the edits are for, if the server says so.
+        version: Option<u64>,
         edits: Vec<TextEdit>,
     },
     Create {
@@ -495,15 +497,17 @@ pub(super) fn text_edits(value: &Value) -> Vec<TextEdit> {
 
 /// Reads a `WorkspaceEdit`.
 pub(super) fn changes(value: &Value) -> Vec<Change> {
-    let edit = |path, edits: Option<&Value>| Change::Edit {
+    let edit = |path, version, edits: Option<&Value>| Change::Edit {
         path,
+        version,
         edits: edits.map(text_edits).unwrap_or_default(),
     };
     if let Some(steps) = value.get("documentChanges").and_then(Value::as_array) {
         let step = |step: &Value| match string(step, "kind") {
             None => {
-                let path = path_at(step.get("textDocument")?, "uri")?;
-                Some(edit(path, step.get("edits")))
+                let document = step.get("textDocument")?;
+                let version = document.get("version").and_then(Value::as_u64);
+                Some(edit(path_at(document, "uri")?, version, step.get("edits")))
             }
             Some("create") => Some(Change::Create {
                 path: path_at(step, "uri")?,
@@ -522,7 +526,7 @@ pub(super) fn changes(value: &Value) -> Vec<Change> {
     let files = value.get("changes").and_then(Value::as_object);
     let files = files.into_iter().flatten();
     files
-        .filter_map(|(uri, edits)| Some(edit(path(uri)?, Some(edits))))
+        .filter_map(|(uri, edits)| Some(edit(path(uri)?, None, Some(edits))))
         .collect()
 }
 
@@ -1262,7 +1266,7 @@ mod tests {
                 path: "/new".into()
             }
         );
-        let Change::Edit { path, edits } = &steps[1] else {
+        let Change::Edit { path, edits, .. } = &steps[1] else {
             panic!()
         };
         assert_eq!(
@@ -1287,6 +1291,7 @@ mod tests {
             old,
             [Change::Edit {
                 path: "/a".into(),
+                version: None,
                 edits: vec![]
             }]
         );

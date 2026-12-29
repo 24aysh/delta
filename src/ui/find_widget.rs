@@ -216,17 +216,17 @@ impl App {
         let Some(Ok(regex)) = query.compile() else {
             return;
         };
-        let ranges: Vec<Range<usize>> = self.find.matches[which].to_vec();
-        let template = self.find.replacement.clone();
+        let ranges: Vec<Range<usize>> = self.find.matches[which.clone()].to_vec();
+        let template = query.template(&regex, &self.find.replacement);
         let Some((doc, view)) = self.active_editor() else {
             return;
         };
+        let text = doc.buffer.rope().to_string();
+        let texts = find::replacements(&regex, &text, which, &template);
         let edits: Vec<Edit> = ranges
             .into_iter()
-            .map(|range| {
-                let text = query.expand(&regex, &doc.buffer.slice(range.clone()), &template);
-                Edit::new(range, text)
-            })
+            .zip(texts)
+            .map(|(range, text)| Edit::new(range, text))
             .collect();
         view.cursors.apply_edits(&mut doc.buffer, &edits);
         let head = view.cursors.primary().end();

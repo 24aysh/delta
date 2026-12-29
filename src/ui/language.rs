@@ -12,7 +12,7 @@ use super::toasts::Severity as ToastSeverity;
 use crate::core::python;
 use crate::core::settings::ServerChoice;
 use crate::lsp::servers::{self, Spec};
-use crate::lsp::{Capabilities, Client, Encoding, Event, Request, Severity};
+use crate::lsp::{Capabilities, Change, Client, Encoding, Event, Request, Severity};
 
 /// Servers take minutes for larger files, and much memory.
 const MAX_CHARS: usize = 5_000_000;
@@ -146,6 +146,20 @@ impl Languages {
             self.pending.insert((server, token), ask);
         }
         token.is_some()
+    }
+
+    /// Whether edits are for the text that a server was told last.
+    pub(super) fn are_current(&mut self, server: u64, changes: &[Change]) -> bool {
+        self.client(server).is_some_and(|client| {
+            changes.iter().all(|change| match change {
+                Change::Edit {
+                    path,
+                    version: Some(version),
+                    ..
+                } => client.is_current(path, *version),
+                _ => true,
+            })
+        })
     }
 
     /// Takes back questions whose answers nobody needs anymore.
@@ -520,9 +534,11 @@ impl App {
                     self.answered(id, ask, reply);
                 }
             }
-            Event::ApplyEdit(changes) => {
-                let encoding = self.languages.encoding(id);
-                self.apply_changes(changes, encoding);
+            Event::ApplyEdit { token, changes } => {
+                let done = self.apply_from_server(id, changes);
+                if let Some(client) = self.languages.client(id) {
+                    client.applied(token, done);
+                }
             }
             Event::Message(severity, text) => {
                 self.log(name, &text);

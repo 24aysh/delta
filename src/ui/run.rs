@@ -942,10 +942,10 @@ impl App {
                     .unwrap_or("cd $dir && your-command $fileName")
                     .to_owned(),
             );
-            let mut text = self.paths.read_settings();
-            if text.trim().is_empty() {
-                text = template();
-            }
+            let text = match self.paths.settings_to_edit() {
+                Ok(text) => text,
+                Err(e) => return self.error(format!("{e:#}")),
+            };
             match crate::core::settings::add_runner_command(&text, lang, &commands[lang]) {
                 Some(text) => {
                     if let Err(e) = self.paths.write_settings(&text) {
@@ -1246,7 +1246,9 @@ impl App {
             }
             Action::BindKey(cmd) => self.bind_key(cmd),
             Action::RenameSymbol(name) => self.rename_symbol(&name),
-            Action::Fix(server, action) => self.run_code_action(server, &action),
+            Action::Fix(server, action, versions) => {
+                self.run_code_action(server, &action, &versions);
+            }
             Action::InsertSnippet(body) => self.insert_snippet(&body),
             Action::EditSnippets { path, language } => self.edit_snippets(&path, language),
             Action::CreateBranch(name) if name.is_empty() => self.quick = Some(Quick::new_branch()),

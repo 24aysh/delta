@@ -295,9 +295,10 @@ impl App {
         self.git_job("commit", move |root| {
             // Like VS Code's smart commit: with nothing staged, commit everything.
             if nothing_staged {
-                git::stage(root, &all)?;
+                git::commit_all(root, &all, &message)
+            } else {
+                git::commit(root, &message)
             }
-            git::commit(root, &message)
         });
     }
 

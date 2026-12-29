@@ -126,7 +126,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let settings = Settings::parse(&launch.paths.read_settings()).unwrap_or_default();
+    let settings = launch
+        .paths
+        .read_settings()
+        .and_then(|text| Settings::parse(&text));
+    // What is wrong with them is said in the window.
+    let settings = settings.unwrap_or_default();
     let icon = egui::IconData {
         rgba: include_bytes!("../assets/delta-64.rgba").to_vec(),
         width: 64,

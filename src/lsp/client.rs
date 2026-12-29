@@ -134,7 +134,11 @@ pub enum Event {
     RefreshDiagnostics,
     /// What the server is busy with, `None` once it is idle.
     Progress(Option<String>),
-    ApplyEdit(Vec<Change>),
+    /// The server waits for [`Client::applied`].
+    ApplyEdit {
+        token: Value,
+        changes: Vec<Change>,
+    },
     Message(Severity, String),
     Log(String),
     /// The server ended although nobody asked it to.
@@ -569,6 +573,18 @@ impl Client {
 
     pub fn is_open(&self, path: &Path) -> bool {
         self.documents.contains_key(path)
+    }
+
+    /// Whether the server was told this version of a file last. Files that are not open have none.
+    pub fn is_current(&self, path: &Path, version: u64) -> bool {
+        let document = self.documents.get(path);
+        document.is_none_or(|document| document.revision == version)
+    }
+
+    /// Answers [`Event::ApplyEdit`].
+    pub fn applied(&self, token: Value, done: bool) {
+        let answer = json!({ "jsonrpc": "2.0", "id": token, "result": { "applied": done } });
+        self.later(move |_| Some(answer));
     }
 
     /// Tells the server what changed in an open file since the last time.
@@ -1335,6 +1351,13 @@ impl Reader {
         match (id, method.as_ref().and_then(Value::as_str)) {
             (Some(id), Some(method)) => {
                 let params = part("params").unwrap_or_default();
+                if method == "workspace/applyEdit" {
+                    let changes = params.get("edit").map(protocol::changes);
+                    return self.shared.emit(Event::ApplyEdit {
+                        token: id,
+                        changes: changes.unwrap_or_default(),
+                    });
+                }
                 let answer = match self.answer(method, &params) {
                     Some(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
                     None => {
@@ -1407,14 +1430,6 @@ impl Reader {
                     }
                 }
                 Value::Null
-            }
-            "workspace/applyEdit" => {
-                let changes = params
-                    .get("edit")
-                    .map(protocol::changes)
-                    .unwrap_or_default();
-                self.shared.emit(Event::ApplyEdit(changes));
-                json!({ "applied": true })
             }
             "workspace/diagnostic/refresh" => {
                 self.shared.emit(Event::RefreshDiagnostics);
@@ -2006,15 +2021,23 @@ mod tests {
         assert_eq!(*client.capabilities(), Capabilities::default());
 
         let edit = json!({"edit": {"changes": {"file:///w/a": []}}});
-        assert_eq!(
-            fake.ask("workspace/applyEdit", edit)["result"]["applied"],
-            true
-        );
+        fake.send(json!({"id": "e", "method": "workspace/applyEdit", "params": edit}));
         let change = Change::Edit {
             path: "/w/a".into(),
+            version: None,
             edits: vec![],
         };
-        assert_eq!(fake.event(), Event::ApplyEdit(vec![change]));
+        let asked = Event::ApplyEdit {
+            token: "e".into(),
+            changes: vec![change],
+        };
+        assert_eq!(fake.event(), asked);
+        client.applied("e".into(), false);
+        let answer = fake.receive();
+        assert_eq!(
+            (&answer["id"], &answer["result"]["applied"]),
+            (&json!("e"), &json!(false))
+        );
         fake.ask("workspace/diagnostic/refresh", Value::Null);
         assert_eq!(fake.event(), Event::RefreshDiagnostics);
         fake.send(json!({"method": "window/showMessage", "params": {"type": 2, "message": "m"}}));

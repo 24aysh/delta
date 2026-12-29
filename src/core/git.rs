@@ -217,6 +217,17 @@ pub fn discard(root: &Path, paths: &[PathBuf]) -> Result<()> {
     with_paths(root, &["checkout", "-q"], paths)
 }
 
+/// Stages these files and commits them, unless one of them still has a conflict: git would take
+/// staging as the sign that it is resolved, and commit its markers.
+pub fn commit_all(root: &Path, paths: &[PathBuf], message: &str) -> Result<()> {
+    let conflicts = run(root, &["ls-files", "--unmerged", "-z"])?;
+    if !conflicts.is_empty() {
+        bail!("There are merge conflicts. Resolve them, stage the files with +, and then commit.");
+    }
+    stage(root, paths)?;
+    commit(root, message)
+}
+
 pub fn commit(root: &Path, message: &str) -> Result<()> {
     run(root, &["commit", "-q", "-m", message]).map(drop)
 }
@@ -287,6 +298,49 @@ mod tests {
         discard(root, std::slice::from_ref(&file))?;
         assert_eq!(std::fs::read_to_string(&file)?, "one\n");
         assert_eq!(branches(root)?, vec!["main"]);
+        Ok(())
+    }
+
+    #[test]
+    fn conflicts_are_not_committed_by_accident() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let git = |args: &str| run(root, &args.split(' ').collect::<Vec<_>>());
+        for args in [
+            "init -q -b main",
+            "config user.email test@example.com",
+            "config user.name Test",
+            "config commit.gpgsign false",
+            "config core.autocrlf false",
+        ] {
+            git(args)?;
+        }
+        let file = root.join("a.txt");
+        let save = |text: &str| -> Result<()> {
+            std::fs::write(&file, text)?;
+            commit_all(root, std::slice::from_ref(&file), text)
+        };
+        save("one\n")?;
+        git("checkout -q -b other")?;
+        save("two\n")?;
+        git("checkout -q main")?;
+        save("three\n")?;
+        assert!(git("merge -q other").is_err());
+
+        let all = std::slice::from_ref(&file);
+        assert_eq!(
+            status(root)?.unwrap().unstaged[0].state,
+            FileState::Conflict
+        );
+        assert!(commit_all(root, all, "merge").is_err());
+        assert_eq!(
+            status(root)?.unwrap().unstaged[0].state,
+            FileState::Conflict
+        );
+        std::fs::write(&file, "both\n")?;
+        stage(root, all)?;
+        commit(root, "merge")?;
+        assert_eq!(show(root, "HEAD", &file)?, "both\n");
         Ok(())
     }
 

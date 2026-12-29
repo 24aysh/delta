@@ -2,8 +2,8 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Write as _};
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::time::SystemTime;
 
@@ -39,7 +39,7 @@ pub fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// Writes through a temporary file so a crash cannot truncate the original.
+/// Writes through a temporary file so that neither a crash nor a full disk can damage the original.
 ///
 /// Symlinks are followed and permissions kept. Falls back to writing in place when the folder is
 /// not writable or the file has other hard links.
@@ -51,28 +51,59 @@ pub fn write(path: &Path, text: &str) -> Result<()> {
     {
         let name = target.file_name().unwrap_or_default().to_string_lossy();
         let temp = dir.join(format!(".{name}.delta-{}", std::process::id()));
-        match write_temp(&temp, &target, text) {
-            Ok(()) => return platform::rename(&temp, &target).with_context(context),
-            // Cleaning up is best effort: the file may never have been created.
-            Err(_) => drop(fs::remove_file(&temp)),
+        if let Some(file) = create_beside(&temp, &target).with_context(context)? {
+            let replaced = fill(file, text).and_then(|()| platform::rename(&temp, &target));
+            let Err(e) = replaced else { return Ok(()) };
+            // Cleaning up is best effort: the error is what matters.
+            drop(fs::remove_file(&temp));
+            // A single file that is mounted into a container can be written, but not replaced.
+            if e.kind() != ErrorKind::ResourceBusy {
+                return Err(e).with_context(context);
+            }
         }
     }
     fs::write(&target, text).with_context(context)
 }
 
-fn write_temp(temp: &Path, target: &Path, text: &str) -> std::io::Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(temp)?;
-    file.write_all(text.as_bytes())?;
-    if let Ok(meta) = fs::metadata(target) {
-        if meta.permissions().readonly() {
-            return Err(std::io::ErrorKind::PermissionDenied.into());
-        }
-        file.set_permissions(meta.permissions())?;
+/// Creates a temporary file with the permissions of `target`, or returns `None` where only `target`
+/// itself can be written.
+fn create_beside(temp: &Path, target: &Path) -> io::Result<Option<File>> {
+    let permissions = fs::metadata(target).ok().map(|m| m.permissions());
+    if permissions.as_ref().is_some_and(fs::Permissions::readonly) {
+        return Ok(None);
     }
-    file.sync_all()
+    let create = || OpenOptions::new().write(true).create_new(true).open(temp);
+    let created = create().or_else(|e| {
+        if e.kind() == ErrorKind::AlreadyExists {
+            // An earlier process with the same number did not get to the end.
+            fs::remove_file(temp)?;
+            return create();
+        }
+        Err(e)
+    });
+    let file = match created {
+        Ok(file) => file,
+        // Writing in place would empty the file first, and then not have the room for the new text.
+        Err(e) if matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded) => {
+            return Err(e);
+        }
+        Err(_) => return Ok(None),
+    };
+    if permissions.is_some_and(|p| file.set_permissions(p).is_err()) {
+        drop(file);
+        fs::remove_file(temp)?;
+        return Ok(None);
+    }
+    Ok(Some(file))
+}
+
+fn fill(mut file: File, text: &str) -> io::Result<()> {
+    file.write_all(text.as_bytes())?;
+    match file.sync_all() {
+        // Some file systems cannot do this.
+        Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => Ok(()),
+        result => result,
+    }
 }
 
 #[cfg(unix)]
@@ -341,6 +372,9 @@ mod tests {
             assert!(fs::symlink_metadata(&link)?.is_symlink());
             assert_eq!(fs::metadata(&real)?.permissions().mode() & 0o777, 0o755);
         }
+        // What an interrupted attempt has left behind is no obstacle.
+        let left = format!(".real.sh.delta-{}", std::process::id());
+        fs::write(dir.path().join(left), "half")?;
         write(&real, "b")?;
         assert_eq!(fs::read_to_string(&real)?, "b");
         assert_eq!(

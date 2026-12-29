@@ -92,7 +92,10 @@ pub enum Ask {
         doc: DocId,
         path: PathBuf,
     },
-    Command,
+    /// The server sends the edits of a command before it answers.
+    Command {
+        versions: Vec<(DocId, u64)>,
+    },
 }
 
 /// A word that leads somewhere, underlined while Ctrl is held.
@@ -104,11 +107,15 @@ pub struct Link {
     encoding: Encoding,
 }
 
+/// Said instead of changing the wrong place.
+const TEXT_CHANGED: &str = "The text has changed in the meantime, so nothing was done.";
+
 /// Fixes that are still being collected from the servers.
 pub struct PendingActions {
     id: u64,
     waiting: usize,
     found: Vec<(u64, CodeAction)>,
+    versions: Vec<(DocId, u64)>,
 }
 
 /// Turns the answer of a server into items for the popup.
@@ -458,8 +465,13 @@ impl App {
             .active_doc()
             .and_then(|d| d.path.clone())
             .unwrap_or_default();
+        // The server has to know the text that the command is for.
+        self.update_servers();
+        let ask = Ask::Command {
+            versions: self.versions(),
+        };
         self.languages
-            .ask(server, &path, Request::Command(command), Ask::Command);
+            .ask(server, &path, Request::Command(command), ask);
     }
 
     /// Applies edits through a view of the document, so that its cursors move along.
@@ -1028,6 +1040,7 @@ impl App {
             id,
             waiting,
             found: Vec::new(),
+            versions: self.versions(),
         });
         if waiting == 0 {
             self.no_server("quick fix");
@@ -1051,6 +1064,10 @@ impl App {
         if pending.found.is_empty() {
             return self.note("No code actions available.");
         }
+        if !self.unchanged(&pending.versions) {
+            return self.note(TEXT_CHANGED);
+        }
+        let versions: Rc<[_]> = pending.versions.into();
         pending.found.sort_by_key(|(_, a)| {
             (
                 !a.preferred,
@@ -1064,7 +1081,10 @@ impl App {
             .take(30)
             .map(|(server, action)| {
                 let title = action.title.replace('\n', " ");
-                item(&title, Action::Fix(server, Rc::new(action)))
+                item(
+                    &title,
+                    Action::Fix(server, Rc::new(action), Rc::clone(&versions)),
+                )
             })
             .collect();
         let below = self.active_editor().and_then(|(doc, view)| {
@@ -1079,7 +1099,15 @@ impl App {
         }
     }
 
-    pub(super) fn run_code_action(&mut self, server: u64, action: &CodeAction) {
+    pub(super) fn run_code_action(
+        &mut self,
+        server: u64,
+        action: &CodeAction,
+        versions: &[(DocId, u64)],
+    ) {
+        if !self.unchanged(versions) {
+            return self.note(TEXT_CHANGED);
+        }
         if let Some(raw) = action.raw.clone().filter(|_| action.edit.is_none()) {
             let path = self
                 .active_doc()
@@ -1101,13 +1129,46 @@ impl App {
         }
     }
 
+    /// Carries out an edit that a server sends by itself, mostly because of a command. Returns
+    /// whether it was done.
+    pub(super) fn apply_from_server(&mut self, server: u64, changes: Vec<Change>) -> bool {
+        // Now the server has been told the current text, so an edit for an older one shows.
+        self.update_servers();
+        let versions_of_commands = self.languages.pending.iter().filter_map(|(key, ask)| {
+            let Ask::Command { versions } = ask else {
+                return None;
+            };
+            (key.0 == server).then_some(versions)
+        });
+        let is_current = versions_of_commands
+            .into_iter()
+            .all(|versions| self.unchanged(versions))
+            && self.languages.are_current(server, &changes);
+        if !is_current {
+            self.note(TEXT_CHANGED);
+            return false;
+        }
+        let encoding = self.languages.encoding(server);
+        let done = self.apply_changes(changes, encoding);
+        // A command can send several edits, and the next one may follow this one.
+        let now = self.versions();
+        for (key, ask) in &mut self.languages.pending {
+            if let Ask::Command { versions } = ask
+                && key.0 == server
+            {
+                versions.clone_from(&now);
+            }
+        }
+        done
+    }
+
     /// Carries out an edit that may span files. Open files are only changed in the editor; the
-    /// others are written, as VS Code does.
-    pub(super) fn apply_changes(&mut self, changes: Vec<Change>, encoding: Encoding) {
-        let (mut open, mut written) = (0, 0);
+    /// others are written, as VS Code does. Returns whether everything worked.
+    pub(super) fn apply_changes(&mut self, changes: Vec<Change>, encoding: Encoding) -> bool {
+        let (mut open, mut written, mut done) = (0, 0, true);
         for change in changes {
             let result = match change {
-                Change::Edit { path, edits } => {
+                Change::Edit { path, edits, .. } => {
                     let doc = self.docs.values().find(|d| d.path.as_ref() == Some(&path));
                     if let Some(doc) = doc {
                         let edits = plain_edits(doc.buffer.rope(), encoding, &edits);
@@ -1124,6 +1185,7 @@ impl App {
             };
             if let Err(e) = result {
                 self.error(format!("{e:#}"));
+                done = false;
                 break;
             }
         }
@@ -1131,6 +1193,7 @@ impl App {
             self.note(format!("Changed {open} open files and {written} others."));
             self.refresh_git();
         }
+        done
     }
 
     /// Whether a server may write a file: only those of the project.
@@ -1299,20 +1362,20 @@ impl App {
             }
             (Ask::Changes { versions }, Ok(reply)) => {
                 if !self.unchanged(&versions) {
-                    return self.note("The text has changed in the meantime, so nothing was done.");
+                    return self.note(TEXT_CHANGED);
                 }
                 match reply {
                     Reply::Changes(changes) if changes.is_empty() => {
                         self.note("There was nothing to change.")
                     }
-                    Reply::Changes(changes) => self.apply_changes(changes, encoding),
+                    Reply::Changes(changes) => drop(self.apply_changes(changes, encoding)),
                     Reply::Action(action) => {
                         // It must not be asked for a second time.
                         let action = CodeAction {
                             raw: None,
                             ..*action
                         };
-                        self.run_code_action(server, &action);
+                        self.run_code_action(server, &action, &versions);
                     }
                     _ => {}
                 }
@@ -1347,7 +1410,7 @@ impl App {
                 | Ask::References
                 | Ask::Symbols { .. }
                 | Ask::Changes { .. }
-                | Ask::Command,
+                | Ask::Command { .. },
                 Err(_),
             ) => {
                 if let Some(problem) = problem {

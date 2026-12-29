@@ -439,7 +439,8 @@ fn write_file(target: &Path, mut contents: impl Read, limit: u64) -> io::Result<
     if let Some(dir) = target.parent() {
         fs::create_dir_all(dir)?;
     }
-    let mut file = File::create(target)?;
+    // The same name a second time, perhaps spelled differently, would replace what was checked.
+    let mut file = File::create_new(target)?;
     let mut start = Vec::new();
     contents.by_ref().take(4).read_to_end(&mut start)?;
     file.write_all(&start)?;
@@ -954,6 +955,7 @@ mod tests {
             &["extension/../../../x"][..],
             &["../x"],
             &["extension/a", "extension/a/b"],
+            &["extension/./package.json"],
         ] {
             let mut files = vec![own];
             files.extend(bad.iter().map(|name| (*name, &b"x"[..])));
