@@ -38,7 +38,16 @@ export function Command({ children, className }: { children: string; className?:
         translate="no"
         className="min-w-0 flex-1 py-2 font-mono text-[13.5px] leading-[1.55] whitespace-pre-wrap [overflow-wrap:anywhere]"
       >
-        {children}
+        {/* Whole words, because a line that ends after a hyphen looks like a space in the command. */}
+        {children.split(/(\s+)/).map((word, i) =>
+          i % 2 ? (
+            word
+          ) : (
+            <span key={i} className="inline-block max-w-full">
+              {word}
+            </span>
+          )
+        )}
       </code>
       <button
         type="button"

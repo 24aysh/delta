@@ -99,7 +99,7 @@ function Card({ platform, onSteps }: { platform: Platform; onSteps: () => void }
             onClick={() => setStarted(true)}
           >
             <DownloadIcon />
-            {started ? "Download again" : `Download, ${megabytes} MB`}
+            {started ? "Download again" : `Download (${megabytes} MB)`}
           </Button>
           <Button
             size="xl"

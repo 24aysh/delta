@@ -8,18 +8,24 @@ export const site = {
 /** The version of the files in `public/downloads`. */
 export const version = "0.1.1"
 
+/** The names that `make package` gives them. */
+const packed = {
+  linux: `delta-${version}-linux-x86_64.tar.gz`,
+  windows: `delta-${version}-windows-x86_64.zip`,
+}
+
 /** The files in `public/downloads`. `make package` in the folder of the editor builds them. */
 export const downloads = {
   linux: {
     name: "Linux",
-    file: "/downloads/delta-linux-x86_64.tar.gz",
+    file: `/downloads/${packed.linux}`,
     megabytes: 14,
     disk: 31,
     system: "Ubuntu 20.04+, Debian 11+, Arch\u00a0Linux",
   },
   windows: {
     name: "Windows",
-    file: "/downloads/delta-windows-x86_64.zip",
+    file: `/downloads/${packed.windows}`,
     megabytes: 11,
     disk: 23,
     system: "Windows 10 or 11",
@@ -31,15 +37,29 @@ export type Platform = keyof typeof downloads
 /** What to type after the download. The commands expect the file where browsers put it. */
 export const commands: Record<Platform, { install: string; open: string }> = {
   linux: {
-    install: "tar -xzf ~/Downloads/delta-linux-x86_64.tar.gz -C ~/.local --strip-components=1",
+    install: `tar -xzf ~/Downloads/${packed.linux} -C ~/.local --strip-components=1`,
     open: "delta ~/project",
   },
   windows: {
     install: [
-      'Expand-Archive "$HOME\\Downloads\\delta-windows-x86_64.zip" "$env:TEMP\\delta" -Force',
+      `Expand-Archive "$HOME\\Downloads\\${packed.windows}" "$env:TEMP\\delta" -Force`,
       'powershell -ExecutionPolicy Bypass -File "$env:TEMP\\delta\\delta-setup.ps1"',
     ].join("\n"),
     open: 'start "$env:LOCALAPPDATA\\Programs\\Delta\\delta.exe"',
+  },
+}
+
+/** What to type to remove Delta again: the program, and what it has saved for the user. */
+export const removing: Record<Platform, { program: string; data: string }> = {
+  linux: {
+    program:
+      "rm -rf ~/.local/bin/delta ~/.local/share/licenses/delta ~/.local/share/applications/delta.desktop ~/.local/share/icons/hicolor/scalable/apps/delta.svg",
+    data: "rm -rf ~/.config/delta ~/.local/share/delta ~/.local/state/delta ~/.cache/delta",
+  },
+  windows: {
+    program:
+      'powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\\Programs\\Delta\\delta-setup.ps1" -Uninstall',
+    data: 'Remove-Item -Recurse -Force "$env:APPDATA\\delta", "$env:LOCALAPPDATA\\delta" -ErrorAction SilentlyContinue',
   },
 }
 

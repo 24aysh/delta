@@ -4,8 +4,8 @@ import { useSyncExternalStore } from "react"
 
 import type { Platform } from "@/lib/site"
 
-/** Either unpack the program that is ready to run, or build it with the Makefile. */
-export type Way = "download" | "make"
+/** Unpack the program that is ready to run, build it with the Makefile, or remove it again. */
+export type Way = "download" | "make" | "remove"
 
 let platform: Platform | null = null
 let way: Way = "download"

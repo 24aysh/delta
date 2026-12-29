@@ -11,7 +11,14 @@ cd "$(dirname "$0")/.."
 image=rust:1.94-bullseye
 work=target/package
 downloads=website/public/downloads
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 mkdir -p "$work/linux" "$downloads"
+
+# Moves a file to the downloads, with the version in its name, and removes the one of the last version.
+put() {
+    rm -f "$downloads"/delta-*-"$2"
+    mv "$1" "$downloads/delta-$version-$2"
+}
 
 docker run --rm --user "$(id -u):$(id -g)" \
     --volume "$PWD:/delta:ro" --volume "$PWD/$work/linux:/build" --workdir /delta \
@@ -28,7 +35,8 @@ install -Dm 644 -t "$linux/share/licenses/delta" LICENSE NOTICE assets/fonts/*-O
 # Only files: with the folders in it, unpacking would change the permissions of those in ~/.local.
 (cd "$stage/linux" && find delta -type f | sort) > "$stage/files"
 tar --create --gzip --owner=0 --group=0 --numeric-owner --directory "$stage/linux" \
-    --files-from "$stage/files" --file "$downloads/delta-linux-x86_64.tar.gz"
+    --files-from "$stage/files" --file "$stage/linux.tar.gz"
+put "$stage/linux.tar.gz" linux-x86_64.tar.gz
 
 if [ -f dist/delta.exe ]; then
     windows=$stage/windows
@@ -37,9 +45,9 @@ if [ -f dist/delta.exe ]; then
     # One file, so that removing Delta has nothing to search for.
     tail -n +1 LICENSE NOTICE assets/fonts/*-OFL.txt assets/fonts/*-LICENSE.txt > "$windows/delta-licenses.txt"
     (cd "$windows" && zip -qr "$OLDPWD/$stage/windows.zip" .)
-    mv "$stage/windows.zip" "$downloads/delta-windows-x86_64.zip"
+    put "$stage/windows.zip" windows-x86_64.zip
 else
-    echo "There is no dist/delta.exe, so the download for Windows stays as it is."
+    echo "There is no dist/delta.exe, so the download for Windows is still that of the last version."
 fi
 
 ls -l "$downloads"
