@@ -4,6 +4,7 @@ use unicode_width::UnicodeWidthChar;
 
 use super::buffer::{Buffer, Edit, EditKind, Selection};
 use super::lang::Language;
+use super::wrap::Rows;
 
 /// Per-document formatting options.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,6 +243,7 @@ impl Cursors {
                 for sel in &mut self.all {
                     sel.anchor = delta.map(sel.anchor);
                     sel.head = delta.map(sel.head);
+                    sel.row_end = false;
                 }
             }
         }
@@ -269,37 +271,61 @@ impl Cursors {
 
     // ----- movement ---------------------------------------------------------------------------
 
-    pub fn move_by(&mut self, buffer: &Buffer, motion: Motion, extend: bool, tab: usize) {
+    /// Moves the cursors. Up, down, home and end go by the rows of the view.
+    pub fn move_by(
+        &mut self,
+        buffer: &Buffer,
+        rows: &Rows,
+        motion: Motion,
+        extend: bool,
+        tab: usize,
+    ) {
         self.sync(buffer);
         for sel in &mut self.all {
             let mut goal = None;
+            let mut row_end = false;
             let head = match motion {
                 Motion::Left if !extend && !sel.is_empty() => sel.start(),
                 Motion::Right if !extend && !sel.is_empty() => sel.end(),
                 Motion::Left => sel.head.saturating_sub(1),
                 Motion::Right => (sel.head + 1).min(buffer.len_chars()),
                 Motion::Up(n) | Motion::Down(n) => {
-                    let line = buffer.line_of(sel.head);
-                    let column = sel
-                        .goal
-                        .unwrap_or_else(|| visual_column(buffer, sel.head, tab));
+                    let (row, column) = rows.place(buffer, sel.head, sel.row_end, tab);
+                    let column = sel.goal.unwrap_or(column);
                     goal = Some(column);
-                    if matches!(motion, Motion::Up(_)) {
-                        if line == 0 {
-                            0
-                        } else {
-                            pos_at(buffer, line.saturating_sub(n), column, tab)
-                        }
-                    } else if line + 1 >= buffer.len_lines() {
+                    let up = matches!(motion, Motion::Up(_));
+                    if up && row == 0 {
+                        0
+                    } else if !up && row + 1 >= rows.len(buffer) {
                         buffer.len_chars()
                     } else {
-                        pos_at(buffer, (line + n).min(buffer.len_lines() - 1), column, tab)
+                        let row = if up { row.saturating_sub(n) } else { row + n };
+                        let (head, end) = rows.pos_at(buffer, row, column, tab);
+                        row_end = end;
+                        head
                     }
                 }
                 Motion::WordLeft => word_left(buffer, sel.head),
                 Motion::WordRight => word_right(buffer, sel.head),
-                Motion::Home => smart_home(buffer, sel.head),
-                Motion::End => buffer.line_end(buffer.line_of(sel.head)),
+                // The first press stays on the row, the second one is about the whole line.
+                Motion::Home | Motion::End => {
+                    let index = rows.row_of(buffer, sel.head, sel.row_end);
+                    let row = rows.get(buffer, index);
+                    let line = buffer.line_start(row.line);
+                    let (start, end) = (line + row.start, line + row.end);
+                    if motion == Motion::Home {
+                        if row.continues() && sel.head != start {
+                            start
+                        } else {
+                            smart_home(buffer, sel.head)
+                        }
+                    } else if row.last || sel.head == end {
+                        buffer.line_end(row.line)
+                    } else {
+                        row_end = true;
+                        end
+                    }
+                }
                 Motion::DocStart => 0,
                 Motion::DocEnd => buffer.len_chars(),
             };
@@ -308,6 +334,7 @@ impl Cursors {
                 sel.anchor = head;
             }
             sel.goal = goal;
+            sel.row_end = row_end;
         }
         self.normalize();
     }
@@ -1509,10 +1536,38 @@ mod tests {
     #[test]
     fn vertical_motion_keeps_the_goal_column() {
         let (b, mut c) = setup("long line|\nx\nlong line");
-        c.move_by(&b, Motion::Down(1), false, 4);
+        let rows = Rows::default();
+        c.move_by(&b, &rows, Motion::Down(1), false, 4);
         assert_eq!(show(&b, &c), "long line\nx|\nlong line");
-        c.move_by(&b, Motion::Down(1), false, 4);
+        c.move_by(&b, &rows, Motion::Down(1), false, 4);
         assert_eq!(show(&b, &c), "long line\nx\nlong line|");
+    }
+
+    #[test]
+    fn motion_follows_wrapped_rows() {
+        // The rows are "one two ", "three four " and "five".
+        let (b, mut c) = setup("one t|wo three four five\nx");
+        let mut rows = Rows::default();
+        rows.set_columns(&b, Some(11), 4);
+        let mut go = |motion| {
+            c.move_by(&b, &rows, motion, false, 4);
+            (c.primary().head, c.primary().row_end)
+        };
+        assert_eq!(go(Motion::Down(1)), (13, false));
+        assert_eq!(go(Motion::Down(1)), (23, false));
+        assert_eq!(go(Motion::Down(1)), (25, false));
+        assert_eq!(go(Motion::Up(2)), (13, false));
+        assert_eq!(go(Motion::End), (19, true));
+        assert_eq!(go(Motion::Home), (8, false));
+        assert_eq!(go(Motion::End), (19, true));
+        assert_eq!(go(Motion::Left), (18, false));
+        assert_eq!(go(Motion::End), (19, true));
+        assert_eq!(go(Motion::Up(1)), (8, true));
+        assert_eq!(go(Motion::Down(1)), (19, true));
+        assert_eq!(go(Motion::End), (23, false));
+        assert_eq!(go(Motion::Home), (19, false));
+        assert_eq!(go(Motion::Home), (0, false));
+        assert_eq!(go(Motion::Up(1)), (0, false));
     }
 
     #[test]
@@ -1520,7 +1575,7 @@ mod tests {
         let (b, mut c) = setup("|foo.bar  baz\nq");
         let mut stops = Vec::new();
         for _ in 0..6 {
-            c.move_by(&b, Motion::WordRight, false, 4);
+            c.move_by(&b, &Rows::default(), Motion::WordRight, false, 4);
             stops.push(c.primary().head);
         }
         assert_eq!(stops, vec![3, 4, 7, 12, 13, 14]);

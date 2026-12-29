@@ -76,6 +76,8 @@ pub struct Settings {
     pub insert_spaces: bool,
     pub detect_indentation: bool,
     pub minimap: bool,
+    /// Lines that are too long continue on the next row.
+    pub word_wrap: bool,
     /// Glide on after a flick on the touchpad.
     pub inertial_scroll: bool,
     pub line_numbers: bool,
@@ -132,6 +134,7 @@ impl Default for Settings {
             insert_spaces: true,
             detect_indentation: true,
             minimap: true,
+            word_wrap: false,
             inertial_scroll: true,
             line_numbers: true,
             cursor_blink: true,
@@ -228,6 +231,8 @@ impl Settings {
         set!(insert_spaces, boolean("editor.insertSpaces"));
         set!(detect_indentation, boolean("editor.detectIndentation"));
         set!(minimap, boolean("editor.minimap.enabled"));
+        // The other values of VS Code wrap too, but at a column of their own.
+        set!(word_wrap, string("editor.wordWrap").map(|s| s != "off"));
         set!(inertial_scroll, boolean("editor.inertialScroll"));
         set!(
             line_numbers,
@@ -349,6 +354,7 @@ const TEMPLATE: &str = r#"// Delta settings. Changes apply as soon as you save t
     "editor.insertSpaces": true,
     // "editor.detectIndentation": true,
     // "editor.minimap.enabled": true,
+    // "editor.wordWrap": "off",
     // Glide on after a flick on the touchpad:
     // "editor.inertialScroll": true,
     // "editor.lineNumbers": "on",

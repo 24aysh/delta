@@ -20,10 +20,11 @@ use super::suggest::{self, Accepted};
 use super::theme::Theme;
 use crate::core::buffer::{Buffer, Selection};
 use crate::core::diff::ChangeKind;
-use crate::core::editing::{self, Motion, char_cells, visual_column};
+use crate::core::editing::{self, Motion, char_cells};
 use crate::core::settings::Settings;
 use crate::core::snippet::Session;
-use crate::core::syntax::Highlighter;
+use crate::core::syntax::{Highlighter, Span};
+use crate::core::wrap::{Row, Rows, column_in};
 use crate::lsp::Severity;
 
 const SCROLLBAR: f32 = 14.0;
@@ -137,6 +138,10 @@ pub fn show(
     view.cursors.sync(&doc.buffer);
 
     let geo = Geometry::new(rect, doc.buffer.len_lines(), m, cx.settings);
+    // One pixel more than the cursor needs at the end of a full row.
+    let columns = ((geo.text.width() - 3.0) / m.width) as usize;
+    let columns = cx.settings.word_wrap.then_some(columns);
+    wrap(&doc.buffer, view, columns, tab, m);
     let response = ui.interact(geo.gutter.union(geo.text), cx.id, Sense::click_and_drag());
     response.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, true, "Editor content"));
     let focused = response.has_focus();
@@ -151,6 +156,7 @@ pub fn show(
         let before = doc.buffer.version();
         let head = view.cursors.primary();
         handle_keyboard(ui, geo.text, doc, view, cx, &mut events);
+        view.rows.sync(&doc.buffer);
         if doc.buffer.version() != before {
             events.push(EditorEvent::Edited);
         }
@@ -206,15 +212,26 @@ pub fn show(
     }
 
     // ----- scrolling ----------------------------------------------------------------------------
-    let lines = doc.buffer.len_lines();
-    let content_height = (lines.saturating_sub(1)) as f32 * m.height + rect.height();
+    let row_count = view.rows.len(&doc.buffer);
+    let content_height = (row_count.saturating_sub(1)) as f32 * m.height + rect.height();
     let mut wheel = draw::wheel(ui, rect);
     if ui.input(|i| i.modifiers.alt) {
         wheel *= 5.0;
     }
     view.scroll.y -= wheel.y;
     // Not left to the scrollbar, which only comes after the text: it would jump back and forth.
-    let side = (view.widest + SPARE) as f32 * m.width - geo.text.width();
+    let wrapped = view.rows.columns().is_some();
+    let content_width = |view: &View| {
+        if wrapped {
+            0.0
+        } else {
+            (view.widest + SPARE) as f32 * m.width
+        }
+    };
+    if wrapped {
+        view.scroll.x = 0.0;
+    }
+    let side = content_width(view) - geo.text.width();
     view.stretch
         .scroll(ui, rect, &mut view.scroll.x, -wheel.x, side);
     if wheel != Vec2::ZERO {
@@ -239,13 +256,23 @@ pub fn show(
         ..grid
     });
     let first = (view.scroll.y / m.height) as usize;
-    let last = (first + (rect.height() / m.height) as usize + 2).min(lines);
+    let last = (first + (rect.height() / m.height) as usize + 2).min(row_count);
+    let visible = first..last;
+    let visible_rows: Vec<Row> = visible
+        .clone()
+        .map(|row| view.rows.get(&doc.buffer, row))
+        .collect();
+    let visible_lines =
+        visible_rows.first().map_or(0, |r| r.line)..visible_rows.last().map_or(0, |r| r.line + 1);
 
     // ----- syntax -------------------------------------------------------------------------------
-    let minimap_lines = geo
+    let minimap_rows = geo
         .minimap
-        .map(|r| minimap_range(r, view.scroll.y, lines, rect, m));
-    let parse_until = minimap_lines.as_ref().map_or(last, |r| r.end.max(last));
+        .map(|r| minimap_range(r, view.scroll.y, row_count, rect, m));
+    let parse_until = minimap_rows.as_ref().map_or(0, |r| {
+        view.rows.get(&doc.buffer, r.end.saturating_sub(1)).line + 1
+    });
+    let parse_until = parse_until.max(visible_lines.end);
     if doc.highlighter.advance(
         &doc.buffer,
         &theme.tokens,
@@ -257,8 +284,7 @@ pub fn show(
 
     // ----- painting -----------------------------------------------------------------------------
     draw::fill(ui.painter(), rect, theme.editor_bg);
-    let visible = first..last;
-    let y_of = |line: usize| (rect.top() + line as f32 * m.height - view.scroll.y).round();
+    let y_of = |row: usize| (rect.top() + row as f32 * m.height - view.scroll.y).round();
     let text_painter = ui.painter_at(geo.text.expand2(vec2(1.0, 0.0)));
     // On whole pixels, or the text and what is painted around it would round differently.
     let x0 = (geo.text.left() - shift.x).round_to_pixels(ui.pixels_per_point());
@@ -266,38 +292,61 @@ pub fn show(
     let columns = first_column..first_column + (geo.text.width() / m.width) as usize + 2;
     let primary = view.cursors.primary();
     let primary_line = doc.buffer.line_of(primary.head);
+    // The cell of a cursor, if it is not scrolled out of view.
+    let cell_of = |pos: usize, row_end: bool| {
+        let (row, column) = view.rows.place(&doc.buffer, pos, row_end, tab);
+        let corner = pos2(x0 + column as f32 * m.width, y_of(row));
+        (row, Rect::from_min_size(corner, vec2(m.width, m.height)))
+    };
 
-    if focused && !view.cursors.has_selection() && visible.contains(&primary_line) {
-        let y = y_of(primary_line);
+    if focused && !view.cursors.has_selection() && visible_lines.contains(&primary_line) {
         let row = Rect::from_min_max(
-            pos2(geo.gutter.left(), y),
-            pos2(geo.text.right(), y + m.height),
+            pos2(
+                geo.gutter.left(),
+                y_of(view.rows.first_of(primary_line)).max(rect.top() - m.height),
+            ),
+            pos2(
+                geo.text.right(),
+                y_of(view.rows.first_of(primary_line + 1)).min(rect.bottom() + m.height),
+            ),
         );
         draw::border_top(ui.painter(), row, theme.line_border);
         draw::border_bottom(ui.painter(), row, theme.line_border);
     }
 
+    // The visible parts of a range, one for each row, and whether the range goes on after the end
+    // of the line.
+    let (buffer, y_at) = (&doc.buffer, &y_of);
+    let parts_of = |range: Range<usize>| {
+        let from = view.rows.row_of(buffer, range.start, false);
+        // A range that ends where a row wraps has nothing on the next one.
+        let to = view.rows.row_of(buffer, range.end, !range.is_empty());
+        let rows = visible_rows.iter().enumerate();
+        let rows = rows.map(move |(i, row)| (first + i, row));
+        rows.filter(move |(index, _)| (from..=to).contains(index))
+            .map(move |(index, row)| {
+                let line = buffer.line_start(row.line);
+                let start = range.start.max(line + row.start);
+                let end = range.end.min(line + row.end).max(start);
+                let x = |pos| x0 + column_in(buffer, row, pos, tab) as f32 * m.width;
+                let y = y_at(index);
+                let r = Rect::from_min_max(pos2(x(start), y), pos2(x(end), y + m.height));
+                (r, row.last && range.end > line + row.end)
+            })
+    };
     let paint_range = |range: Range<usize>, color: Color32, eol: bool, radius: f32| {
-        let from = doc.buffer.line_of(range.start).max(visible.start);
-        let to = doc.buffer.line_of(range.end).min(visible.end);
-        for line in from..=to {
-            if !visible.contains(&line) {
-                continue;
+        for (mut r, goes_on) in parts_of(range) {
+            if eol && goes_on {
+                r.max.x += m.width * 0.7;
             }
-            let start = doc.buffer.line_start(line).max(range.start);
-            let end = doc.buffer.line_end(line).min(range.end);
-            let a = visual_column(&doc.buffer, start, tab) as f32 * m.width;
-            let mut b = visual_column(&doc.buffer, end.max(start), tab) as f32 * m.width;
-            if eol && range.end > end {
-                b += m.width * 0.7;
-            }
-            let y = y_of(line);
-            let r = Rect::from_min_max(pos2(x0 + a, y), pos2(x0 + b, y + m.height));
             text_painter.rect_filled(r, radius, color);
         }
     };
 
-    let offsets = doc.buffer.line_start(visible.start)..doc.buffer.line_end(visible.end.max(1) - 1);
+    let edge = |row: Option<&Row>, at: fn(&Row) -> usize| {
+        row.map_or(0, |row| doc.buffer.line_start(row.line) + at(row))
+    };
+    let offsets = edge(visible_rows.first(), |r| r.start)..edge(visible_rows.last(), |r| r.end);
     let from = cx.find_matches.partition_point(|r| r.end < offsets.start);
     for (i, range) in cx.find_matches.iter().enumerate().skip(from) {
         if range.start > offsets.end {
@@ -311,7 +360,12 @@ pub fn show(
         paint_range(range.clone(), color, false, 2.0);
     }
     if cx.find_matches.is_empty() {
-        for range in similar_words(&doc.buffer, primary, &visible, view.cursors.all().len()) {
+        for range in similar_words(
+            &doc.buffer,
+            primary,
+            &visible_lines,
+            view.cursors.all().len(),
+        ) {
             let color = if primary.is_empty() {
                 theme.word_highlight
             } else {
@@ -341,7 +395,8 @@ pub fn show(
     paint_indent_guides(
         &text_painter,
         doc,
-        &visible,
+        visible.start,
+        &visible_rows,
         primary_line,
         x0,
         &y_of,
@@ -355,25 +410,23 @@ pub fn show(
         && let Some((a, b)) = editing::matching_bracket(&doc.buffer, primary.head)
     {
         for pos in [a, b] {
-            let line = doc.buffer.line_of(pos);
-            if visible.contains(&line) {
-                let x = x0 + visual_column(&doc.buffer, pos, tab) as f32 * m.width;
-                let r = Rect::from_min_size(pos2(x, y_of(line)), vec2(m.width, m.height));
+            let (row, r) = cell_of(pos, false);
+            if visible.contains(&row) {
                 text_painter.rect_filled(r, 0.0, theme.bracket_bg);
                 draw::outline(&text_painter, r, 0.0, theme.bracket_border);
             }
         }
     }
 
-    let mut widest = view.widest;
-    for line in visible.clone() {
-        let origin = pos2(x0, y_of(line));
-        let width = paint_line(
+    let mut widest = 0;
+    for (index, row) in visible.clone().zip(&visible_rows) {
+        let origin = pos2(x0, y_of(index));
+        let width = paint_row(
             &text_painter,
             m,
             &doc.buffer,
             &doc.highlighter,
-            line,
+            row,
             origin,
             &columns,
             tab,
@@ -381,7 +434,6 @@ pub fn show(
         );
         widest = widest.max(width);
     }
-    view.widest = widest;
 
     for problem in cx.problems {
         if problem.range.start > offsets.end {
@@ -398,34 +450,37 @@ pub fn show(
                 0.0,
             );
         }
-        let lines = doc.buffer.line_of(problem.range.start)..=doc.buffer.line_of(problem.range.end);
-        for line in lines.filter(|l| visible.contains(l)) {
-            let start = doc.buffer.line_start(line).max(problem.range.start);
-            let end = doc.buffer.line_end(line).min(problem.range.end).max(start);
-            let from = x0 + visual_column(&doc.buffer, start, tab) as f32 * m.width;
-            let to = x0 + visual_column(&doc.buffer, end, tab) as f32 * m.width;
+        for (part, _) in parts_of(problem.range.clone()) {
+            let (from, to) = (part.left(), part.right());
             if problem.inner.deprecated {
-                let y = y_of(line) + m.height * 0.55;
+                let y = part.top() + m.height * 0.55;
                 let r = Rect::from_min_max(pos2(from, y), pos2(to, y + 1.0));
                 text_painter.rect_filled(r, 0.0, theme.editor_fg.gamma_multiply(0.7));
             }
             if problem.inner.severity != Severity::Hint {
                 let (_, color) = problems::severity_icon(problem.inner.severity, theme);
-                problems::squiggle(&text_painter, from, to, y_of(line) + m.height - 1.0, color);
+                problems::squiggle(&text_painter, from, to, part.bottom() - 1.0, color);
             }
         }
     }
     if let Some(link) = &cx.link {
-        let line = doc.buffer.line_of(link.start);
-        if visible.contains(&line) {
-            let from = x0 + visual_column(&doc.buffer, link.start, tab) as f32 * m.width;
-            let y = y_of(line) + m.height - 2.0;
-            let r = Rect::from_min_size(pos2(from, y), vec2(link.len() as f32 * m.width, 1.0));
+        for (part, _) in parts_of(link.clone()) {
+            let y = part.bottom() - 2.0;
+            let r = Rect::from_min_max(pos2(part.left(), y), pos2(part.right(), y + 1.0));
             text_painter.rect_filled(r, 0.0, theme.link);
         }
     }
 
-    paint_gutter(ui.painter(), &geo, doc, view, &visible, &y_of, cx, focused);
+    paint_gutter(
+        ui.painter(),
+        &geo,
+        doc,
+        view,
+        &visible_lines,
+        &y_of,
+        cx,
+        focused,
+    );
 
     // ----- cursors ------------------------------------------------------------------------------
     let window_focused = ui.input(|i| i.focused);
@@ -443,19 +498,16 @@ pub fn show(
         }
         if !blink || phase < 0.5 {
             for sel in view.cursors.all() {
-                let line = doc.buffer.line_of(sel.head);
-                if visible.contains(&line) {
-                    let x = x0 + visual_column(&doc.buffer, sel.head, tab) as f32 * m.width;
-                    let r = Rect::from_min_size(pos2(x.round(), y_of(line)), vec2(2.0, m.height));
+                let (row, cell) = cell_of(sel.head, sel.row_end);
+                if visible.contains(&row) {
+                    let corner = pos2(cell.left().round(), cell.top());
+                    let r = Rect::from_min_size(corner, vec2(2.0, m.height));
                     text_painter.rect_filled(r, 0.0, theme.cursor);
                 }
             }
         }
     }
-    let caret = pos2(
-        x0 + visual_column(&doc.buffer, primary.head, tab) as f32 * m.width,
-        y_of(primary_line),
-    );
+    let caret = cell_of(primary.head, primary.row_end).1.min;
     if focused {
         ui.output_mut(|o| {
             o.ime = Some(egui::output::IMEOutput {
@@ -474,6 +526,9 @@ pub fn show(
         }
     }
 
+    if !wrapped {
+        view.widest = view.widest.max(widest);
+    }
     if view.scroll.x > 0.0 {
         // Soft edge that shows there is text to the left.
         let edge = Rect::from_min_size(geo.text.left_top(), vec2(4.0, rect.height()));
@@ -484,13 +539,13 @@ pub fn show(
         );
     }
 
-    if let (Some(map), Some(range)) = (geo.minimap, minimap_lines) {
+    if let (Some(map), Some(range)) = (geo.minimap, minimap_rows) {
         minimap(ui, map, rect, range, doc, view, cx);
     }
 
     // ----- scrollbars ---------------------------------------------------------------------------
     draw::border_left(ui.painter(), geo.scrollbar, theme.ruler_border);
-    paint_ruler(ui.painter(), geo.scrollbar, doc, primary_line, cx);
+    paint_ruler(ui.painter(), geo.scrollbar, doc, view, cx);
     bar.show(
         ui,
         cx.id.with("v"),
@@ -504,7 +559,7 @@ pub fn show(
     );
     let bar = Scrollbar {
         vertical: false,
-        content: (view.widest + SPARE) as f32 * m.width,
+        content: content_width(view),
         viewport: geo.text.width(),
     };
     bar.show(ui, cx.id.with("h"), track, &mut view.scroll.x, theme);
@@ -530,6 +585,18 @@ pub fn show(
     events
 }
 
+/// Spreads the lines over rows. The text at the top stays there when the width changes.
+fn wrap(buffer: &Buffer, view: &mut View, columns: Option<usize>, tab: usize, m: &Metrics) {
+    view.rows.sync(buffer);
+    let y = view.scroll.y / m.height;
+    let row = view.rows.get(buffer, y as usize);
+    if view.rows.set_columns(buffer, columns, tab) {
+        let top = buffer.line_start(row.line) + row.start;
+        let row = view.rows.row_of(buffer, top, false);
+        view.scroll.y = (row as f32 + y.fract()) * m.height;
+    }
+}
+
 /// Inserts the selected suggestion.
 fn accept(doc: &mut Document, view: &mut View, cx: &EditorCx<'_>, events: &mut Vec<EditorEvent>) {
     let variables = Variables::new(doc, view, cx.root, &cx.clipboard.text);
@@ -553,8 +620,9 @@ fn scroll_to_cursor(
     m: &Metrics,
     tab: usize,
 ) {
-    let head = view.cursors.primary().head;
-    let y = buffer.line_of(head) as f32 * m.height;
+    let primary = view.cursors.primary();
+    let (row, column) = view.rows.place(buffer, primary.head, primary.row_end, tab);
+    let y = row as f32 * m.height;
     let height = geo.text.height();
     let hidden = y < view.scroll.y || y + m.height > view.scroll.y + height;
     match how {
@@ -565,7 +633,10 @@ fn scroll_to_cursor(
             view.scroll.y = view.scroll.y.clamp(low, y);
         }
     }
-    let x = visual_column(buffer, head, tab) as f32 * m.width;
+    if view.rows.columns().is_some() {
+        return;
+    }
+    let x = column as f32 * m.width;
     let margin = 4.0 * m.width;
     let low = (x + margin - geo.text.width()).max(0.0);
     view.scroll.x = view.scroll.x.clamp(low, (x - margin).max(low));
@@ -574,6 +645,7 @@ fn scroll_to_cursor(
     }
 }
 
+/// Paints a whole line, however long it is, and returns its width in columns.
 #[expect(clippy::too_many_arguments, reason = "plain painting parameters")]
 pub fn paint_line(
     painter: &Painter,
@@ -586,21 +658,40 @@ pub fn paint_line(
     tab: usize,
     theme: &Theme,
 ) -> usize {
+    let row = Rows::default().get(buffer, line);
+    paint_row(
+        painter,
+        m,
+        buffer,
+        highlighter,
+        &row,
+        origin,
+        columns,
+        tab,
+        theme,
+    )
+}
+
+/// Paints the part of a line that is on one row, and returns where it ends, in columns.
+#[expect(clippy::too_many_arguments, reason = "plain painting parameters")]
+fn paint_row(
+    painter: &Painter,
+    m: &Metrics,
+    buffer: &Buffer,
+    highlighter: &Highlighter,
+    row: &Row,
+    origin: Pos2,
+    columns: &Range<usize>,
+    tab: usize,
+    theme: &Theme,
+) -> usize {
     let mut out = Line::new(m);
-    let mut spans = highlighter.spans(line).iter();
-    let mut span = spans.next();
-    let mut left = span.map_or(0, |s| s.len);
-    let mut column = 0;
-    for c in buffer.rope().line(line).chars() {
-        if c == '\n' {
-            break;
-        }
-        while left == 0 && span.is_some() {
-            span = spans.next();
-            left = span.map_or(0, |s| s.len);
-        }
+    // Tabs need the column in the unwrapped line.
+    let mut column = row.column;
+    for (c, span) in spanned(buffer, highlighter, row) {
         let cells = char_cells(c, column, tab);
-        if column + cells >= columns.start && c != '\t' {
+        let at = column - row.column + row.indent;
+        if at + cells >= columns.start && c != '\t' {
             let style = span.map_or(Style::plain(theme.editor_fg), |s| Style {
                 color: s
                     .color
@@ -610,18 +701,41 @@ pub fn paint_line(
                 underline: s.underline,
                 strike: false,
             });
-            out.push(column, c, cells, style);
+            out.push(at, c, cells, style);
         }
         column += cells;
-        left = left.saturating_sub(1);
-        if column > columns.end.min(MAX_COLUMNS) {
+        if at + cells > columns.end.min(MAX_COLUMNS) {
             // The rest is out of view, but the total width matters for the scrollbar.
-            column += buffer.line_len(line).saturating_sub(column);
+            column += (row.end - row.start).saturating_sub(at + cells);
             break;
         }
     }
     out.paint(painter, origin);
-    column
+    column - row.column + row.indent
+}
+
+/// The chars of a row, each with the span that it belongs to.
+fn spanned<'a>(
+    buffer: &'a Buffer,
+    highlighter: &'a Highlighter,
+    row: &Row,
+) -> impl Iterator<Item = (char, Option<&'a Span>)> {
+    let mut spans = highlighter.spans(row.line).iter();
+    let mut span = spans.next();
+    let mut left = span.map_or(0, |s| s.len as usize);
+    let mut skip = row.start;
+    let start = buffer.line_start(row.line);
+    let text = buffer.rope().slice(start + row.start..start + row.end);
+    text.chars().map(move |c| {
+        while span.is_some() && left <= skip {
+            skip -= left;
+            span = spans.next();
+            left = span.map_or(0, |s| s.len as usize);
+        }
+        left = left.saturating_sub(skip + 1);
+        skip = 0;
+        (c, span)
+    })
 }
 
 /// Other occurrences of the word under the cursor, or of the selected text.
@@ -670,7 +784,8 @@ fn similar_words(
 fn paint_indent_guides(
     painter: &Painter,
     doc: &Document,
-    visible: &Range<usize>,
+    first: usize,
+    rows: &[Row],
     cursor_line: usize,
     x0: f32,
     y_of: &impl Fn(usize) -> f32,
@@ -679,6 +794,7 @@ fn paint_indent_guides(
 ) {
     let size = doc.indent.size.max(1);
     let lines = doc.buffer.len_lines();
+    let visible = rows.first().map_or(0, |r| r.line)..rows.last().map_or(0, |r| r.line + 1);
     let own = |line: usize| -> Option<usize> {
         let mut column = 0;
         for c in doc.buffer.rope().line(line).chars() {
@@ -721,9 +837,14 @@ fn paint_indent_guides(
         }
         top..bottom + 1
     });
-    for line in visible.clone() {
-        let columns = indent(line);
-        let y = y_of(line);
+    for (i, row) in rows.iter().enumerate() {
+        let line = row.line;
+        let mut columns = indent(line);
+        if row.continues() {
+            // Rows without room for the indentation have text there.
+            columns = columns.min(row.indent);
+        }
+        let y = y_of(first + i);
         for level in 0..columns.div_ceil(size) {
             let lit =
                 active == Some(level) && active_lines.as_ref().is_some_and(|r| r.contains(&line));
@@ -771,7 +892,7 @@ fn paint_gutter(
             for (i, c) in number.chars().enumerate() {
                 out.push(i, c, 1, Style::plain(color));
             }
-            out.paint(painter, pos2(x, y_of(line)));
+            out.paint(painter, pos2(x, y_of(view.rows.first_of(line))));
         }
     }
     let x = geo.numbers_right + 7.0;
@@ -779,7 +900,7 @@ fn paint_gutter(
         if change.end < visible.start || change.start > visible.end {
             continue;
         }
-        let from = y_of(change.start);
+        let from = y_of(view.rows.first_of(change.start));
         match change.kind {
             ChangeKind::Deleted => {
                 let tip = vec![
@@ -799,17 +920,21 @@ fn paint_gutter(
                 } else {
                     theme.gutter_modified
                 };
-                let r = Rect::from_min_max(pos2(x, from), pos2(x + 3.0, y_of(change.end)));
+                let r = Rect::from_min_max(
+                    pos2(x, from),
+                    pos2(x + 3.0, y_of(view.rows.first_of(change.end))),
+                );
                 painter.rect_filled(r, 0.0, color);
             }
         }
     }
 }
 
-fn paint_ruler(painter: &Painter, rect: Rect, doc: &Document, cursor: usize, cx: &EditorCx<'_>) {
+fn paint_ruler(painter: &Painter, rect: Rect, doc: &Document, view: &View, cx: &EditorCx<'_>) {
     let theme = cx.theme;
-    let lines = doc.buffer.len_lines().max(1) as f32;
-    let y_of = |line: usize| rect.top() + (line as f32 / lines) * rect.height();
+    let rows = &view.rows;
+    let count = rows.len(&doc.buffer).max(1) as f32;
+    let y_of = |row: usize| rect.top() + (row as f32 / count) * rect.height();
     let mark = |from: usize, to: usize, x: Range<f32>, color: Color32| {
         let top = y_of(from);
         let bottom = y_of(to).max(top + 3.0);
@@ -826,23 +951,23 @@ fn paint_ruler(painter: &Painter, rect: Rect, doc: &Document, cursor: usize, cx:
             ChangeKind::Deleted => theme.gutter_deleted,
         };
         mark(
-            change.start,
-            change.end,
+            rows.first_of(change.start),
+            rows.first_of(change.end),
             1.0..5.0,
             color.gamma_multiply(0.6),
         );
     }
     let mut previous = usize::MAX;
     for range in cx.find_matches.iter().take(5_000) {
-        let line = doc.buffer.line_of(range.start);
-        if line != previous {
+        let row = rows.row_of(&doc.buffer, range.start, false);
+        if row != previous {
             mark(
-                line,
-                line,
+                row,
+                row,
                 5.0..10.0,
                 Color32::from_rgba_unmultiplied(0xD1, 0x86, 0x16, 0x7E),
             );
-            previous = line;
+            previous = row;
         }
     }
     for problem in cx
@@ -851,27 +976,29 @@ fn paint_ruler(painter: &Painter, rect: Rect, doc: &Document, cursor: usize, cx:
         .filter(|p| p.inner.severity <= Severity::Warning)
     {
         let (_, color) = problems::severity_icon(problem.inner.severity, theme);
-        mark(problem.line, problem.line, 10.0..14.0, color);
+        let row = rows.first_of(problem.line);
+        mark(row, row, 10.0..14.0, color);
     }
-    let y = y_of(cursor);
+    let primary = view.cursors.primary();
+    let y = y_of(rows.row_of(&doc.buffer, primary.head, primary.row_end));
     let r = Rect::from_min_size(pos2(rect.left() + 1.0, y), vec2(rect.width() - 1.0, 2.0));
     painter.rect_filled(r, 0.0, theme.cursor.gamma_multiply(0.6));
 }
 
 // ----- minimap ----------------------------------------------------------------------------------
 
-/// Lines shown in the minimap. It scrolls proportionally when the file is taller than the map.
-fn minimap_range(map: Rect, scroll: f32, lines: usize, rect: Rect, m: &Metrics) -> Range<usize> {
+/// Rows shown in the minimap. It scrolls proportionally when the file is taller than the map.
+fn minimap_range(map: Rect, scroll: f32, rows: usize, rect: Rect, m: &Metrics) -> Range<usize> {
     let fits = (map.height() / MINIMAP_LINE) as usize;
-    if lines <= fits {
-        return 0..lines;
+    if rows <= fits {
+        return 0..rows;
     }
-    let max_scroll = (lines - 1) as f32 * m.height;
+    let max_scroll = (rows - 1) as f32 * m.height;
     let page = rect.height() / m.height;
-    let extra = lines as f32 + page - fits as f32;
+    let extra = rows as f32 + page - fits as f32;
     let first = (scroll / max_scroll.max(1.0) * extra) as usize;
-    let first = first.min(lines - 1);
-    first..(first + fits).min(lines)
+    let first = first.min(rows - 1);
+    first..(first + fits).min(rows)
 }
 
 fn minimap(
@@ -889,6 +1016,7 @@ fn minimap(
         doc: doc.id,
         generation: doc.highlighter.generation(),
         version: doc.buffer.version(),
+        columns: view.rows.columns(),
         first: range.start,
         rect: map,
         dark: theme.dark,
@@ -897,7 +1025,7 @@ fn minimap(
     let mesh = match cached {
         Some((_, mesh)) => Arc::clone(mesh),
         None => {
-            let mesh = Arc::new(minimap_mesh(map, range.clone(), doc, theme));
+            let mesh = Arc::new(minimap_mesh(map, range.clone(), doc, &view.rows, theme));
             view.minimap = Some((key, Arc::clone(&mesh)));
             mesh
         }
@@ -905,12 +1033,12 @@ fn minimap(
     let painter = ui.painter_at(map);
     let response = ui.interact(map, cx.id.with("minimap"), Sense::click_and_drag());
 
-    let top_line = view.scroll.y / m.height;
+    let top_row = view.scroll.y / m.height;
     let page = rect.height() / m.height;
     let slider = Rect::from_min_size(
         pos2(
             map.left(),
-            map.top() + (top_line - range.start as f32) * MINIMAP_LINE,
+            map.top() + (top_row - range.start as f32) * MINIMAP_LINE,
         ),
         vec2(map.width(), page * MINIMAP_LINE),
     );
@@ -924,27 +1052,31 @@ fn minimap(
         painter.rect_filled(slider, 0.0, color);
     }
     if let Some(pos) = response.interact_pointer_pos() {
-        let lines = doc.buffer.len_lines();
+        let rows = view.rows.len(&doc.buffer);
         let shown = (range.len() as f32 * MINIMAP_LINE).max(1.0);
         let target = if response.drag_started() || response.clicked() {
             range.start as f32 + (pos.y - map.top()) / MINIMAP_LINE - page / 2.0
         } else {
-            let by = response.drag_delta().y / shown * lines as f32;
-            top_line + by
+            let by = response.drag_delta().y / shown * rows as f32;
+            top_row + by
         };
         view.scroll.y = (target * m.height).max(0.0);
     }
 }
 
-fn minimap_mesh(map: Rect, range: Range<usize>, doc: &Document, theme: &Theme) -> Mesh {
+fn minimap_mesh(
+    map: Rect,
+    range: Range<usize>,
+    doc: &Document,
+    rows: &Rows,
+    theme: &Theme,
+) -> Mesh {
     let mut mesh = Mesh::default();
     let max = (map.width() - 6.0) as usize;
-    for (row, line) in range.enumerate() {
-        let y = map.top() + row as f32 * MINIMAP_LINE;
-        let mut spans = doc.highlighter.spans(line).iter();
-        let mut span = spans.next();
-        let mut left = span.map_or(0, |s| s.len);
-        let mut column = 0;
+    for (i, index) in range.enumerate() {
+        let y = map.top() + i as f32 * MINIMAP_LINE;
+        let row = rows.get(&doc.buffer, index);
+        let mut column = row.indent;
         // Start column and color of the current run of ink.
         let mut run: Option<(usize, Color32)> = None;
         let mut close = |run: &mut Option<(usize, Color32)>, end: usize| {
@@ -959,13 +1091,9 @@ fn minimap_mesh(map: Rect, range: Range<usize>, doc: &Document, theme: &Theme) -
                 );
             }
         };
-        for c in doc.buffer.rope().line(line).chars() {
-            if c == '\n' || column >= max {
+        for (c, span) in spanned(&doc.buffer, &doc.highlighter, &row) {
+            if column >= max {
                 break;
-            }
-            while left == 0 && span.is_some() {
-                span = spans.next();
-                left = span.map_or(0, |s| s.len);
             }
             let color = span
                 .and_then(|s| s.color)
@@ -977,8 +1105,8 @@ fn minimap_mesh(map: Rect, range: Range<usize>, doc: &Document, theme: &Theme) -
                 close(&mut run, column);
                 run = Some((column, color));
             }
-            column += char_cells(c, column, doc.indent.size);
-            left = left.saturating_sub(1);
+            let in_line = column - row.indent + row.column;
+            column += char_cells(c, in_line, doc.indent.size);
         }
         close(&mut run, column.min(max));
     }
@@ -1019,14 +1147,14 @@ fn handle_mouse(
         && pressed
         && mods.ctrl
         && link.is_some_and(|link| {
-            grid.at(buffer, pointer)
+            grid.at(buffer, &view.rows, pointer)
                 .is_some_and(|at| link.contains(&at))
         })
     {
         return true;
     }
     if on_editor && secondary {
-        let at = grid.nearest(buffer, pointer);
+        let (at, _) = grid.nearest(buffer, &view.rows, pointer);
         let inside = view
             .cursors
             .all()
@@ -1037,7 +1165,7 @@ fn handle_mouse(
         }
     }
     if on_editor && pressed {
-        let at = grid.nearest(buffer, pointer);
+        let (at, row_end) = grid.nearest(buffer, &view.rows, pointer);
         let clicks = count_clicks(ui, response.id, pointer, time);
         let in_gutter = geo.gutter.contains(pointer);
         let (mode, origin) = if in_gutter || clicks == 3 {
@@ -1047,13 +1175,20 @@ fn handle_mouse(
         } else {
             (DragMode::Char, at..at)
         };
+        let row_end = row_end && mode == DragMode::Char;
         if mods.shift && clicks == 1 && !in_gutter {
             let anchor = view.cursors.primary().anchor;
-            view.cursors.set(Selection::new(anchor, at));
+            view.cursors.set(Selection {
+                row_end,
+                ..Selection::new(anchor, at)
+            });
             let origin = anchor..anchor;
             view.drag = Some(Drag { mode, origin });
         } else {
-            let sel = Selection::new(origin.start, origin.end);
+            let sel = Selection {
+                row_end,
+                ..Selection::new(origin.start, origin.end)
+            };
             if mods.alt {
                 view.cursors.add(sel);
             } else {
@@ -1085,11 +1220,11 @@ fn handle_mouse(
         view.scroll.y = (view.scroll.y + step).max(0.0);
         ui.ctx().request_repaint();
     }
-    let at = Grid {
+    let (at, row_end) = Grid {
         scroll: view.shift(),
         ..*grid
     }
-    .nearest(buffer, pointer);
+    .nearest(buffer, &view.rows, pointer);
     let here = match drag.mode {
         DragMode::Char => at..at,
         DragMode::Word => editing::token_at(buffer, at),
@@ -1100,7 +1235,10 @@ fn handle_mouse(
     } else {
         Selection::new(drag.origin.start, here.end.max(drag.origin.end))
     };
-    view.cursors.set_primary(sel);
+    view.cursors.set_primary(Selection {
+        row_end: row_end && drag.mode == DragMode::Char,
+        ..sel
+    });
     view.active_at = time;
     false
 }
@@ -1187,6 +1325,7 @@ fn handle_keyboard(
                 if popup_key(key, modifiers, doc, view, cx, out) {
                     continue;
                 }
+                view.rows.sync(&doc.buffer);
                 handle_key(key, modifiers, doc, view, &edit, page, tab);
             }
             _ => continue,
@@ -1324,7 +1463,7 @@ fn handle_key(
         _ => return,
     };
     if !mods.alt {
-        cursors.move_by(buffer, motion, mods.shift, tab);
+        cursors.move_by(buffer, &view.rows, motion, mods.shift, tab);
     }
 }
 
@@ -1458,6 +1597,148 @@ mod tests {
             let at = window.fingers(TouchPhase::Move, -1.0, 0.0);
             assert_eq!(at.context("no text")?.x, start.x - i as f32);
         }
+        Ok(())
+    }
+
+    impl Window {
+        /// Presses a key together with the text that the system sends for it.
+        fn press(&mut self, key: Key, modifiers: Modifiers, text: Option<&str>) {
+            let mut events = vec![Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }];
+            events.extend(text.map(|t| Event::Text(t.to_owned())));
+            self.frame(events);
+            self.frame(Vec::new());
+        }
+
+        fn toggle_wrap(&mut self) {
+            self.press(Key::Z, Modifiers::ALT, Some("z"));
+        }
+
+        fn click(&mut self, pos: Pos2) {
+            for pressed in [true, false] {
+                self.frame(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+            }
+        }
+
+        fn editor(&mut self) -> anyhow::Result<(&mut Document, &mut View)> {
+            self.app.active_editor().context("no editor")
+        }
+
+        /// The middle of the cell at a column of a row.
+        fn cell(&mut self, row: usize, column: usize) -> anyhow::Result<Pos2> {
+            let grid = self.editor()?.1.grid.context("not painted")?;
+            let cell = vec2(column as f32 + 0.1, row as f32 + 0.5) * grid.cell;
+            Ok(grid.text.left_top() + cell - grid.scroll)
+        }
+    }
+
+    #[test]
+    fn alt_z_toggles_word_wrap() -> anyhow::Result<()> {
+        let text = format!("here{}\nend", " word".repeat(100));
+        let mut window = Window::new(&text)?;
+        let pos = window.cell(0, 2)?;
+        window.click(pos);
+        assert_eq!(window.editor()?.1.rows.columns(), None);
+        window.toggle_wrap();
+        assert!(window.app.settings.word_wrap);
+        let (doc, view) = window.editor()?;
+        assert_eq!(doc.buffer.slice(0..doc.buffer.len_chars()), text);
+        let columns = view.rows.columns().context("not wrapped")?;
+        assert_eq!(
+            view.rows.len(&doc.buffer),
+            504_usize.div_ceil(columns / 5 * 5) + 1
+        );
+        // It is a setting, so the next window has it too.
+        let settings = std::fs::read_to_string(&window.app.paths.settings)?;
+        assert!(
+            settings.contains(r#""editor.wordWrap": "on""#),
+            "{settings}"
+        );
+        window.toggle_wrap();
+        let (doc, view) = window.editor()?;
+        assert_eq!(view.rows.len(&doc.buffer), 2);
+        assert_eq!(doc.buffer.version(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn wrapped_text_can_be_clicked_and_edited() -> anyhow::Result<()> {
+        let mut window = Window::new(&format!("    here{}\nend", " word".repeat(100)))?;
+        window.toggle_wrap();
+        let (doc, view) = window.editor()?;
+        let second = view.rows.get(&doc.buffer, 1);
+        assert_eq!((second.line, second.indent), (0, 4));
+        // Three cells after the indentation of the second row.
+        let pos = window.cell(1, 7)?;
+        window.click(pos);
+        assert_eq!(window.editor()?.1.cursors.primary().head, second.start + 3);
+        window.frame(vec![Event::Text("X".into())]);
+        window.frame(Vec::new());
+        let at = second.start + 3;
+        assert_eq!(window.editor()?.0.buffer.slice(at..at + 1), "X");
+        // To the right of a full row is its end, not the start of the next one.
+        let pos = pos2(window.cell(0, 0)?.x + 5000.0, window.cell(0, 0)?.y);
+        let right = window.editor()?.1.grid.context("not painted")?.text.right();
+        window.click(pos2(right - 1.0, pos.y));
+        let (doc, view) = window.editor()?;
+        let first = view.rows.get(&doc.buffer, 0);
+        let primary = view.cursors.primary();
+        assert_eq!((primary.head, primary.row_end), (first.end, true));
+        // Down goes to the next row of the same line.
+        window.press(Key::Home, Modifiers::NONE, None);
+        window.press(Key::ArrowDown, Modifiers::NONE, None);
+        let (doc, view) = window.editor()?;
+        assert_eq!(doc.buffer.line_of(view.cursors.primary().head), 0);
+        assert_eq!(view.cursors.primary().head, second.start);
+        Ok(())
+    }
+
+    #[test]
+    fn wrapped_text_stays_in_place() -> anyhow::Result<()> {
+        let line = format!("{}\n", "some words ".repeat(40));
+        let mut window = Window::new(&line.repeat(200))?;
+        let height = window.app.editor_metrics.height;
+        window.editor()?.1.scroll.y = 100.0 * height;
+        let top = |window: &mut Window| -> anyhow::Result<usize> {
+            let (doc, view) = window.editor()?;
+            let row = (view.scroll.y / height).round() as usize;
+            Ok(view.rows.get(&doc.buffer, row).line)
+        };
+        window.frame(Vec::new());
+        assert_eq!(top(&mut window)?, 100);
+        window.toggle_wrap();
+        assert_eq!(top(&mut window)?, 100);
+        // Half the width, in both views of the same file.
+        window.app.split_editor();
+        window.frame(Vec::new());
+        window.frame(Vec::new());
+        assert_eq!(top(&mut window)?, 100);
+        // The last row can be reached, and nothing moves sideways.
+        window.press(Key::End, Modifiers::CTRL, None);
+        window.fingers(TouchPhase::Start, 0.0, 0.0);
+        window.fingers(TouchPhase::Move, -50.0, 0.0);
+        let (doc, view) = window.editor()?;
+        assert_eq!(view.scroll.x, 0.0);
+        let rows = view.rows.len(&doc.buffer);
+        assert!(
+            rows > 600 && view.scroll.y > (rows - 60) as f32 * height,
+            "{rows}"
+        );
+        window.toggle_wrap();
+        assert_eq!(window.editor()?.1.rows.len(&Buffer::from_text("")), 1);
         Ok(())
     }
 }

@@ -597,7 +597,7 @@ impl App {
             let spot = self.spot();
             let caret = self.active_editor().and_then(|(doc, view)| {
                 let grid = view.grid?;
-                Some(grid.rect_of(&doc.buffer, view.cursors.primary().head))
+                Some(grid.rect_of(&doc.buffer, &view.rows, view.cursors.primary().head))
                     .filter(|r| grid.text.intersects(*r))
             });
             let here = active == Some(call.tab) && spot.is_some_and(|(doc, ..)| doc == call.doc);
@@ -644,7 +644,7 @@ impl App {
             .get(&hover.doc)
             .filter(|d| d.buffer.version() == hover.version)?;
         let grid = tab.view.grid?;
-        let rect = grid.rect_of(&doc.buffer, hover.range.start);
+        let rect = grid.rect_of(&doc.buffer, &tab.view.rows, hover.range.start);
         grid.text.intersects(rect).then_some(rect)
     }
 
@@ -668,11 +668,12 @@ impl App {
                 .iter()
                 .filter_map(|g| g.active_tab())
                 .find(|t| t.id == hover.tab);
-            let grid = tab.and_then(|t| t.view.grid);
+            let view = tab.map(|t| &t.view);
+            let grid = view.and_then(|v| Some((v.grid?, &v.rows)));
             let doc = self.docs.get(&hover.doc);
             let holds = grid
                 .zip(doc)
-                .is_some_and(|(g, d)| hover.holds(pointer, &d.buffer, &g));
+                .is_some_and(|((g, rows), d)| hover.holds(pointer, &d.buffer, rows, &g));
             if !holds && (pressed || !hover.pinned) {
                 self.languages.hover = None;
             }
@@ -684,11 +685,11 @@ impl App {
         let target = self.groups.iter().enumerate().find_map(|(i, group)| {
             let tab = group.active_tab()?;
             let doc = self.docs.get(&tab.doc()?)?;
-            let at = tab
-                .view
-                .grid
-                .filter(|_| over_text && !doc.binary)?
-                .at(&doc.buffer, pointer)?;
+            let at = tab.view.grid.filter(|_| over_text && !doc.binary)?.at(
+                &doc.buffer,
+                &tab.view.rows,
+                pointer,
+            )?;
             Some((
                 i,
                 tab.id,
@@ -1069,7 +1070,7 @@ impl App {
         let below = self.active_editor().and_then(|(doc, view)| {
             Some(
                 view.grid?
-                    .rect_of(&doc.buffer, view.cursors.primary().head)
+                    .rect_of(&doc.buffer, &view.rows, view.cursors.primary().head)
                     .left_bottom(),
             )
         });

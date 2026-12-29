@@ -30,6 +30,9 @@ pub struct Selection {
     pub head: usize,
     /// Visual column that vertical movement tries to keep.
     pub goal: Option<usize>,
+    /// With word wrap, the end of a row and the start of the next one are the same position.
+    /// This says that the head is shown at the end of the row.
+    pub row_end: bool,
 }
 
 impl Selection {
@@ -42,6 +45,7 @@ impl Selection {
             anchor,
             head,
             goal: None,
+            row_end: false,
         }
     }
 

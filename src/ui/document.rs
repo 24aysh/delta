@@ -11,12 +11,13 @@ use super::inertia::Stretch;
 use super::suggest::Suggest;
 use crate::core::buffer::Buffer;
 use crate::core::diff::{self, Change};
-use crate::core::editing::{Cursors, EditContext, Indent, pos_at, visual_column};
+use crate::core::editing::{Cursors, EditContext, Indent};
 use crate::core::files::{self, Contents};
 use crate::core::lang::{self, Language};
 use crate::core::settings::Settings;
 use crate::core::snippet::Session;
 use crate::core::syntax::Highlighter;
+use crate::core::wrap::Rows;
 
 pub type DocId = u64;
 
@@ -238,6 +239,8 @@ pub struct MinimapKey {
     pub doc: DocId,
     pub generation: u64,
     pub version: u64,
+    /// The width of word wrap.
+    pub columns: Option<usize>,
     pub first: usize,
     pub rect: egui::Rect,
     pub dark: bool,
@@ -253,35 +256,41 @@ pub struct Grid {
 }
 
 impl Grid {
-    /// The place between two chars that is nearest to a point.
-    pub fn nearest(&self, buffer: &Buffer, p: Pos2) -> usize {
-        self.locate(buffer, p, f32::round)
+    /// The place between two chars that is nearest to a point, and whether that is the end of a
+    /// row whose line goes on below.
+    pub fn nearest(&self, buffer: &Buffer, rows: &Rows, p: Pos2) -> (usize, bool) {
+        let cell = self.cell_at(p);
+        if cell.y < 0.0 {
+            return (0, false);
+        }
+        rows.pos_at(buffer, cell.y as usize, cell.x.round() as usize, self.tab)
     }
 
     /// The char below a point.
-    pub fn at(&self, buffer: &Buffer, p: Pos2) -> Option<usize> {
-        let below =
-            (p.y - self.text.top() + self.scroll.y) / self.cell.y >= buffer.len_lines() as f32;
-        let at = self.locate(buffer, p, f32::floor);
-        let real = buffer.char_at(at).is_some_and(|c| c != '\n');
-        (self.text.contains(p) && !below && real).then_some(at)
+    pub fn at(&self, buffer: &Buffer, rows: &Rows, p: Pos2) -> Option<usize> {
+        let cell = self.cell_at(p);
+        let (row, column) = (cell.y as usize, cell.x as usize);
+        if !self.text.contains(p)
+            || row >= rows.len(buffer)
+            || column < rows.get(buffer, row).indent
+        {
+            return None;
+        }
+        let (at, row_end) = rows.pos_at(buffer, row, column, self.tab);
+        let real = !row_end && buffer.char_at(at).is_some_and(|c| c != '\n');
+        real.then_some(at)
     }
 
-    fn locate(&self, buffer: &Buffer, p: Pos2, round: fn(f32) -> f32) -> usize {
-        let y = (p.y - self.text.top() + self.scroll.y) / self.cell.y;
-        if y < 0.0 {
-            return 0;
-        }
-        let line = (y as usize).min(buffer.len_lines() - 1);
-        let column = ((p.x - self.text.left() + self.scroll.x) / self.cell.x).max(0.0);
-        pos_at(buffer, line, round(column) as usize, self.tab)
+    /// The column and the row at a point, which can lie above the text.
+    fn cell_at(&self, p: Pos2) -> Vec2 {
+        let from = p - self.text.left_top() + self.scroll;
+        vec2((from.x / self.cell.x).max(0.0), from.y / self.cell.y)
     }
 
     /// The cell of a char, which may be scrolled out of view.
-    pub fn rect_of(&self, buffer: &Buffer, at: usize) -> Rect {
-        let column = visual_column(buffer, at, self.tab) as f32;
-        let line = buffer.line_of(at) as f32;
-        let corner = vec2(column * self.cell.x, line * self.cell.y) - self.scroll;
+    pub fn rect_of(&self, buffer: &Buffer, rows: &Rows, at: usize) -> Rect {
+        let (row, column) = rows.place(buffer, at, false, self.tab);
+        let corner = vec2(column as f32 * self.cell.x, row as f32 * self.cell.y) - self.scroll;
         Rect::from_min_size(pos2(self.text.left(), self.text.top()) + corner, self.cell)
     }
 }
@@ -290,6 +299,8 @@ impl Grid {
 #[derive(Default)]
 pub struct View {
     pub cursors: Cursors,
+    /// The rows that the lines take, which are more than the lines with word wrap.
+    pub rows: Rows,
     pub scroll: Vec2,
     pub stretch: Stretch,
     pub reveal: Option<Reveal>,

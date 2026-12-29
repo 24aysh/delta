@@ -21,3 +21,4 @@ pub mod snippet;
 pub mod syntax;
 pub mod words;
 pub mod workspace_search;
+pub mod wrap;

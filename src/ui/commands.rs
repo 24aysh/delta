@@ -191,6 +191,7 @@ commands! {
     RecentEditor "workbench.action.quickOpenPreviousRecentlyUsedEditorInGroup" "View: Open Previous Recently Used Editor in Group" [CTRL Tab Always];
     OldestEditor "workbench.action.quickOpenLeastRecentlyUsedEditorInGroup" "View: Open Least Recently Used Editor in Group" [CTRL_SHIFT Tab Always];
     AllEditors "workbench.action.showAllEditors" "View: Show All Editors" [K CTRL P Always];
+    ToggleWordWrap "editor.action.toggleWordWrap" "View: Toggle Word Wrap" [ALT Z Workbench];
     ToggleMinimap "editor.action.toggleMinimap" "View: Toggle Minimap";
     ZoomIn "workbench.action.zoomIn" "View: Zoom In" [CTRL Equals Always] [CTRL Plus Always] [CTRL_SHIFT Equals Always];
     ZoomOut "workbench.action.zoomOut" "View: Zoom Out" [CTRL Minus Always];
@@ -371,6 +372,7 @@ pub static MENU_BAR: &[(&str, &[MenuEntry])] = &[
             None,
             Some((Cmd::ToggleSidebar, "Primary Side Bar")),
             Some((Cmd::TogglePanel, "Panel")),
+            Some((Cmd::ToggleWordWrap, "Word Wrap")),
             Some((Cmd::ToggleMinimap, "Minimap")),
             Some((Cmd::SplitEditor, "Split Editor Right")),
             None,

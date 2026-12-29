@@ -23,7 +23,7 @@ in the Extensions view; nothing gets slower to support it.
 | `make lint` | `cargo fmt --check` and clippy with warnings as errors |
 | `make check` | both; has to pass before a change is done |
 | `make bench` | frame times and memory, without a window |
-| `make install`, `make uninstall` | for the current user |
+| `make install`, `make update`, `make uninstall` | for the current user; `update` pulls first |
 | `make package` | the downloads of the website, on Linux with Docker |
 
 The Makefile works on Linux and Windows. On Windows it calls `scripts/windows.ps1`, which has to run
@@ -34,6 +34,7 @@ in Windows PowerShell 5.1: plain ASCII, no `&&`, no `?:`.
 - `src/main.rs`: command line, window options.
 - `src/core/`: everything without a user interface. It must not depend on egui.
   - `buffer.rs`, `editing.rs`: text (a rope), cursors, edits, undo.
+  - `wrap.rs`: word wrap. Views count in rows, not in lines; without word wrap both are the same.
   - `syntax.rs`, `lang.rs`: highlighting, the table of languages.
   - `settings.rs`, `extension.rs`, `registry.rs`: settings and state, installed extensions, Open VSX
     and npm.

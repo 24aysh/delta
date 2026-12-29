@@ -13,6 +13,7 @@ You need Rust 1.92 or newer, a C compiler and `make`.
 make                      # builds dist/delta
 ./dist/delta ~/project    # opens a folder; files work too: delta main.py:12
 make install              # copies it to ~/.local/bin and adds a menu entry
+make update               # later: gets the newest version from GitHub and installs it
 ```
 
 ### Windows
@@ -30,6 +31,7 @@ Then, in the folder of Delta:
 ```powershell
 make              # builds dist\delta.exe
 make install      # also installs it, with a Start menu entry and a desktop icon
+make update       # later: gets the newest version from GitHub and installs it
 make uninstall    # removes it again; settings stay
 ```
 
@@ -49,6 +51,8 @@ Studio Installer.
 
 - **Editing:** several cursors, undo, find and replace with regular expressions, bracket matching,
   minimap, split editors, tabs with preview, auto save. Files that were open come back.
+- **Word wrap:** `Alt+Z` or View > Word Wrap. Long lines then continue on the next row, below their
+  indentation. It is the setting `editor.wordWrap`, so it stays on until you turn it off.
 - **Scrolling** with a touchpad (Wayland) glides on after a flick, keeps its direction, and gives way
   a little at the sides of the text. `"editor.inertialScroll": false` turns that off.
 - **Languages:** syntax colors for all common languages. With a language server also completions,
@@ -85,6 +89,7 @@ as `Shift+Alt+F` to format. `Ctrl+K Ctrl+S` shows and changes them all.
 | `Ctrl+Shift+O`, `Ctrl+T` | Symbols of the file, of the project |
 | `Ctrl+Alt+N`, `Ctrl+Alt+M` | Run the file, stop it |
 | `Ctrl+\`, `Ctrl+K Z` | Split the editor, Zen mode |
+| `Alt+Z` | Word wrap |
 
 `Ctrl+K Ctrl+F` is different: VS Code formats the selection with it. To change shortcuts by hand,
 run "Preferences: Open Keyboard Shortcuts (JSON)". The file has VS Code's format:
@@ -187,7 +192,8 @@ of a Rust project, for example. To use one that is already on your computer, or 
 
 - Delta does not run the JavaScript of extensions. Themes, icons, snippets and the servers above
   work; extensions such as GitLens, Prettier or debuggers do not, and the Extensions view says so.
-- There is no debugger, no word wrap, no folding and no settings page yet.
+- There is no debugger, no folding and no settings page yet.
+- Word wrap leaves out comparisons, and files of more than 20 MB or 300,000 lines.
 - It is developed on Linux. The Windows version is new and has been used little so far. It needs a
   graphics driver with OpenGL 2 or newer, which remote desktops and virtual machines may not have.
 

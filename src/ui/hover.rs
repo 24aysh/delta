@@ -11,6 +11,7 @@ use super::markdown::{Look, Markdown};
 use super::problems::{Problem, severity_icon};
 use super::theme::Theme;
 use crate::core::buffer::Buffer;
+use crate::core::wrap::Rows;
 use crate::lsp::{Severity, Signature};
 
 const WIDTH: f32 = 560.0;
@@ -79,10 +80,10 @@ impl Hover {
     }
 
     /// Whether the pointer is still at the text or in the popup.
-    pub fn holds(&self, pointer: Pos2, buffer: &Buffer, grid: &Grid) -> bool {
+    pub fn holds(&self, pointer: Pos2, buffer: &Buffer, rows: &Rows, grid: &Grid) -> bool {
         self.rect.is_some_and(|r| r.expand(6.0).contains(pointer))
             || grid
-                .at(buffer, pointer)
+                .at(buffer, rows, pointer)
                 .is_some_and(|at| self.range.contains(&at))
     }
 

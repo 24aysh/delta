@@ -114,6 +114,7 @@ impl App {
             Cmd::ToggleAutoSave => self.settings.auto_save != AutoSave::Off,
             Cmd::ToggleSidebar => self.sidebar_visible,
             Cmd::TogglePanel => self.panel.visible,
+            Cmd::ToggleWordWrap => self.settings.word_wrap,
             Cmd::ToggleMinimap => self.settings.minimap,
             _ => false,
         }

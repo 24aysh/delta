@@ -132,6 +132,7 @@ impl App {
                     return true;
                 }
                 escaped |= key == Key::Escape;
+                swallow_text = false;
                 let pressed = |stroke: Stroke| stroke.matches(key, physical, mods);
                 if let Some(first) = chord.take() {
                     // The second key may also have produced text.
@@ -149,6 +150,8 @@ impl App {
                 match keymap.find(None, pressed, |when| allowed(when, false)) {
                     Some(command) => {
                         commands.push(command);
+                        // Alt and a letter also arrive as text.
+                        swallow_text = mods.alt;
                         false
                     }
                     None => true,
@@ -629,6 +632,10 @@ impl App {
                     self.focus_editor();
                     self.reveal_active_in_explorer();
                 }
+            }
+            Cmd::ToggleWordWrap => {
+                let value = if self.settings.word_wrap { "off" } else { "on" };
+                self.set_setting("editor.wordWrap", value.into());
             }
             Cmd::ToggleMinimap => {
                 let on = !self.settings.minimap;

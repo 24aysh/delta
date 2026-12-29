@@ -1097,16 +1097,20 @@ impl App {
             Some(Content::Extension(id)) => Content::Extension(id.clone()),
             _ => Content::Welcome,
         };
-        let cursors = self
-            .active_tab()
-            .map(|t| (t.view.cursors.clone(), t.view.scroll));
+        // The rows go along, because the scroll position counts them.
+        let view = self.active_tab().map(|t| {
+            let view = &t.view;
+            (view.cursors.clone(), view.rows.clone(), view.scroll)
+        });
         let at = self.active_group + 1;
         self.groups.insert(at, Group::default());
         self.group_weights.insert(at, 1.0);
         self.active_group = at;
         self.add_tab(content, false);
-        if let (Some((cursors, scroll)), Some(tab)) = (cursors, self.groups[at].active_tab_mut()) {
+        if let (Some((cursors, rows, scroll)), Some(tab)) = (view, self.groups[at].active_tab_mut())
+        {
             tab.view.cursors = cursors;
+            tab.view.rows = rows;
             tab.view.scroll = scroll;
         }
     }

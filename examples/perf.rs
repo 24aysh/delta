@@ -14,6 +14,7 @@ struct Bench {
     ctx: egui::Context,
     app: App,
     started: Instant,
+    width: f32,
 }
 
 impl Bench {
@@ -30,6 +31,7 @@ impl Bench {
             ctx,
             app,
             started: Instant::now(),
+            width: 1600.0,
         }
     }
 
@@ -37,7 +39,7 @@ impl Bench {
     fn frame(&mut self, events: Vec<Event>) -> Duration {
         let started = Instant::now();
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 1000.0))),
             time: Some(self.started.elapsed().as_secs_f64()),
             focused: true,
             events,
@@ -176,6 +178,28 @@ fn main() {
     let typed = (0..200).map(|_| bench.frame(vec![Event::Text("b".into())]));
     report("typing at the end", typed.collect());
     memory("60k line file, all visited");
+
+    let wrap = bench.key(Key::Z, Modifiers::ALT);
+    println!(
+        "{:34} {:.2} ms",
+        "turning on word wrap",
+        (wrap + bench.frame(Vec::new())).as_secs_f64() * 1e3
+    );
+    let typed = (0..200).map(|_| bench.frame(vec![Event::Text("b".into())]));
+    report("typing, wrapped", typed.collect());
+    let pointer = Event::PointerMoved(Pos2::new(700.0, 500.0));
+    bench.frame(vec![pointer]);
+    let scrolled = (0..200).map(|_| bench.frame(vec![wheel(9.0)])).collect();
+    report("scrolling, wrapped", scrolled);
+    let resized = (0..60).map(|i| {
+        bench.width = 1600.0 - 10.0 * i as f32;
+        bench.frame(Vec::new())
+    });
+    let resized = resized.collect();
+    bench.width = 1600.0;
+    report("changing the width, wrapped", resized);
+    memory("60k line file, wrapped");
+    bench.key(Key::Z, Modifiers::ALT);
 
     // The integrated terminal under a flood of output.
     let marker = dir.join("done");
