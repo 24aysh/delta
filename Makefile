@@ -4,7 +4,7 @@ CARGO ?= cargo
 ARGS  ?=
 
 .DEFAULT_GOAL := build
-.PHONY: build run dev test bench lint fmt check install uninstall clean help
+.PHONY: build run dev test bench lint fmt check install uninstall package clean help
 
 build: ## Compile the release binary into dist
 run: ## Build and start it; pass a folder with ARGS="path"
@@ -16,6 +16,7 @@ fmt: ## Format the code
 check: ## Everything that has to pass before a change is done
 install: ## Install for this user with a menu entry; PREFIX="path" for another place
 uninstall: ## Remove what `make install` added
+package: ## Pack the downloads for the website; on Linux, needs Docker
 clean: ## Delete build output
 help: ## List the targets
 
@@ -86,6 +87,9 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/delta
 	rm -f $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/delta.svg
 	rm -f $(DESTDIR)$(PREFIX)/share/applications/delta.desktop
+
+package:
+	scripts/package.sh
 
 clean:
 	$(CARGO) clean

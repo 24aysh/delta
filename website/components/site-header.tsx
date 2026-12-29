@@ -10,6 +10,7 @@ const LINKS = [
   ["Speed", "#speed"],
   ["Features", "#features"],
   ["Themes", "#themes"],
+  ["Install", "#install"],
   ["Questions", "#questions"],
 ] as const
 

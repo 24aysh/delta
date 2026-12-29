@@ -11,10 +11,12 @@ npm run build    # then: npm start
 
 ## Before it goes online
 
-- `lib/site.ts` has the links and the numbers. `downloads.linux` and `downloads.windows` are empty:
-  the buttons then say that the download is not there yet. With an address they become normal links.
-- Set `NEXT_PUBLIC_SITE_URL` to the address of the site when you build it. Previews in chats and on X
-  need it for their picture.
+- `public/downloads/` has the files that the page offers, and `lib/site.ts` their sizes, the commands
+  to install them, the links and the numbers. For a new version, build Delta on Windows, put its
+  `delta.exe` into `dist/`, and run `make package` on Linux in the folder of the editor. It needs
+  Docker.
+- On Vercel the site knows its own address, which previews in chats and on X need for their picture.
+  Anywhere else, set `NEXT_PUBLIC_SITE_URL` to it when you build the site.
 
 ## What is where
 

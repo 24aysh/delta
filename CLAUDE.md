@@ -24,6 +24,7 @@ in the Extensions view; nothing gets slower to support it.
 | `make check` | both; has to pass before a change is done |
 | `make bench` | frame times and memory, without a window |
 | `make install`, `make uninstall` | for the current user |
+| `make package` | the downloads of the website, on Linux with Docker |
 
 The Makefile works on Linux and Windows. On Windows it calls `scripts/windows.ps1`, which has to run
 in Windows PowerShell 5.1: plain ASCII, no `&&`, no `?:`.

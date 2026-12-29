@@ -1,5 +1,6 @@
 import { Closing } from "@/components/closing"
 import { Hero } from "@/components/hero"
+import { Install } from "@/components/install"
 import { NoAgents } from "@/components/no-agents"
 import { Questions } from "@/components/questions"
 import { SiteHeader } from "@/components/site-header"
@@ -23,6 +24,7 @@ export default function Home() {
         <NoAgents />
         <Tools />
         <Themes />
+        <Install />
         <Questions />
       </main>
       <Closing />
