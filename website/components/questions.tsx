@@ -15,7 +15,7 @@ const QUESTIONS = [
   {
     question: "What is missing?",
     answer:
-      "A debugger, word wrap, folding, and a page for the settings. You change those in settings.json, with the names that you know from VS Code.",
+      "A debugger, folding, and a page for the settings. You change those in settings.json, with the names that you know from VS Code.",
   },
   {
     question: "Which systems does it run on?",

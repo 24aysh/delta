@@ -64,7 +64,7 @@ export function Install() {
             No account, no setup wizard.{" "}
             {way === "download"
               ? "To get a newer version later, delete the old download and do the same again."
-              : "To get a newer version later, run git pull and make install in the folder."}
+              : "To get a newer version later, run make update in the folder."}
           </p>
           <Tabs.List
             aria-label="System"

@@ -8,7 +8,7 @@ import { Command } from "@/components/command"
 import { DeltaLogo } from "@/components/marks"
 import { Button } from "@/components/ui/button"
 import { chooseSteps } from "@/lib/install-choice"
-import { commands, downloads, type Platform } from "@/lib/site"
+import { commands, downloads, type Platform, version } from "@/lib/site"
 
 /** What a download is, the button that starts it, and then the next step. */
 export function DownloadCard({
@@ -76,7 +76,7 @@ function Card({ platform, onSteps }: { platform: Platform; onSteps: () => void }
         <Dialog.Description className="mt-1.5 text-ash" role="status">
           {started
             ? "The download has started. When it is done, install it with this:"
-            : "Version 0.1, free and open source."}
+            : `Version ${version}, free and open source.`}
         </Dialog.Description>
         {started ? (
           <Command className="mt-5">{commands[platform].install}</Command>

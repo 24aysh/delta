@@ -5,6 +5,9 @@ export const site = {
   x: "https://x.com/24aysh",
 }
 
+/** The version of the files in `public/downloads`. */
+export const version = "0.1.1"
+
 /** The files in `public/downloads`. `make package` in the folder of the editor builds them. */
 export const downloads = {
   linux: {

@@ -43,4 +43,4 @@ else
 fi
 
 ls -l "$downloads"
-echo "Now change the sizes in website/lib/site.ts if they are different."
+echo "Now change the version and the sizes in website/lib/site.ts if they are different."
