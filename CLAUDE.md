@@ -44,6 +44,7 @@ in Windows PowerShell 5.1: plain ASCII, no `&&`, no `?:`.
     these shells read for it are in `assets/shell/`.
   - `python.rs`: interpreters and virtual environments. Nothing from an opened folder is run to find
     out about it, and its environment is only activated after the user has selected it.
+  - `backup.rs`: copies of unsaved text, one folder for each process, for after a crash.
   - `platform.rs`: differences between operating systems.
 - `src/lsp/`: `client.rs` talks to one server, `protocol.rs` has the messages as plain data,
   `servers.rs` is the table of known servers.
@@ -90,5 +91,5 @@ Both have to work, and most changes are only tried on one. So:
 
 - Do not commit, push or create branches unless you are asked to.
 - Liquid glass effects, animations and a full audit were postponed. Do not start them unasked.
-- `.claude/` is not part of the repository. If it has skills for Rust, egui or the website that disagree
-  with this file, this file wins.
+- `.claude/skills` has skills of others, listed in `SOURCES.md` there. Where they disagree with this
+  file, this file wins.

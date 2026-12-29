@@ -13,7 +13,8 @@ core.[0-9]*
 *.dmp
 
 # Personal settings of tools
-.claude/
+.claude/*.local.json
+.claude/worktrees/
 CLAUDE.local.md
 .env
 .env.*
