@@ -1,0 +1,47 @@
+//! The workbench: everything that draws or reacts to input.
+
+mod activity_icons;
+mod app;
+mod assist;
+mod chrome;
+mod codicon;
+mod commands;
+mod dialog;
+mod document;
+mod draw;
+mod editor_view;
+mod editors;
+mod explorer;
+mod extension_page;
+mod extensions;
+mod file_icons;
+mod find_widget;
+mod fonts;
+mod grid;
+mod groups;
+mod hover;
+mod icons;
+mod inertia;
+mod installer;
+mod keymap;
+mod language;
+mod markdown;
+mod marketplace;
+mod menu;
+mod panel;
+mod pictures;
+mod problems;
+mod python;
+mod quick;
+mod run;
+mod scm;
+mod search_view;
+mod snippets;
+mod suggest;
+mod terminal;
+mod terminal_view;
+mod theme;
+mod themes;
+mod toasts;
+
+pub use app::{App, Launch};

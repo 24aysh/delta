@@ -1,0 +1,687 @@
+//! One shell running in a pseudo terminal, and the translation of input into escape sequences.
+
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use alacritty_terminal::Term;
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Point};
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::{Config, TermMode};
+use alacritty_terminal::tty::{self, Options};
+use alacritty_terminal::vte::ansi::{self, CursorShape};
+use anyhow::{Context as _, Result};
+use egui::{Key, Modifiers, PointerButton};
+
+use crate::core::settings::{CursorStyle, Settings};
+use crate::core::shell::{Dialect, Shell};
+
+/// Forwards events from the terminal thread and wakes up the interface.
+#[derive(Clone)]
+pub struct Proxy {
+    tx: Sender<Event>,
+    ctx: egui::Context,
+    /// Set when there is new output. A flag instead of a queued event, because nothing empties the
+    /// queue while the window is minimized and the output can go on for hours.
+    printed: Arc<AtomicBool>,
+}
+
+impl EventListener for Proxy {
+    fn send_event(&self, event: Event) {
+        if matches!(event, Event::Wakeup) {
+            // The interface has not looked at the previous output yet, so it knows already.
+            if self.printed.swap(true, Ordering::AcqRel) {
+                return;
+            }
+        } else {
+            // The receiver only disappears together with the terminal itself.
+            drop(self.tx.send(event));
+        }
+        self.ctx.request_repaint();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Size {
+    pub columns: usize,
+    pub lines: usize,
+}
+
+impl Dimensions for Size {
+    fn total_lines(&self) -> usize {
+        self.lines
+    }
+
+    fn screen_lines(&self) -> usize {
+        self.lines
+    }
+
+    fn columns(&self) -> usize {
+        self.columns
+    }
+}
+
+/// What terminals have in common.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Look {
+    pub cursor: CursorStyle,
+    pub scrollback: usize,
+}
+
+impl Look {
+    pub fn of(settings: &Settings) -> Self {
+        Self {
+            cursor: settings.terminal_cursor,
+            scrollback: settings.terminal_scrollback,
+        }
+    }
+
+    fn config(self) -> Config {
+        let shape = match self.cursor {
+            CursorStyle::Line => CursorShape::Beam,
+            CursorStyle::Block => CursorShape::Block,
+            CursorStyle::Underline => CursorShape::Underline,
+        };
+        Config {
+            scrolling_history: self.scrollback,
+            default_cursor_style: ansi::CursorStyle {
+                shape,
+                blinking: false,
+            },
+            ..Default::default()
+        }
+    }
+}
+
+pub struct Terminal {
+    pub id: u64,
+    pub name: String,
+    /// The shell as the setting would name it.
+    pub setting: String,
+    /// The language of the shell.
+    pub dialect: Dialect,
+    pub title: Option<String>,
+    pub term: Arc<FairMutex<Term<Proxy>>>,
+    pub events: Receiver<Event>,
+    sender: EventLoopSender,
+    size: Size,
+    /// Fraction of a line left over from smooth scrolling.
+    pub scroll_rest: f32,
+    /// Cell the mouse was last reported at.
+    pub mouse_cell: Option<(usize, usize)>,
+    /// Process id of the shell.
+    shell_pid: u32,
+    /// Whether the shell ran a program when that was checked last.
+    #[cfg(windows)]
+    looked: std::cell::Cell<Option<(Instant, bool)>>,
+    /// Command lines that wait until the shell shows its prompt.
+    queued: VecDeque<String>,
+    /// Since when the first of them waits.
+    queued_at: Instant,
+    /// The last char of the prompt, known from when something was first typed at it.
+    prompt: Cell<Option<char>>,
+    /// The processes do not tell whether the shell runs something, so its prompt has to.
+    asks_prompt: bool,
+    /// When the terminal last printed something.
+    last_output: Option<Instant>,
+    printed: Arc<AtomicBool>,
+}
+
+/// Whether the process `pid` is what its terminal currently runs in the foreground.
+#[cfg(not(windows))]
+fn foreground_is(pid: u32) -> Option<bool> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The program name is in parentheses and may contain anything; numbers follow after it:
+    // state, parent, group, session, terminal, foreground group.
+    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    Some(fields.get(2)? == fields.get(5)?)
+}
+
+impl Terminal {
+    pub fn spawn(
+        ctx: &egui::Context,
+        id: u64,
+        shell: &Shell,
+        cwd: Option<&Path>,
+        variables: Vec<(String, String)>,
+        look: Look,
+    ) -> Result<Self> {
+        let program = shell.program.to_string_lossy().into_owned();
+        let dialect = shell.dialect();
+        let env: HashMap<String, String> = [
+            ("TERM", "xterm-256color"),
+            ("COLORTERM", "truecolor"),
+            ("TERM_PROGRAM", "delta"),
+            ("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION")),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .chain(variables)
+        .collect();
+        // Windows gets one long command line, where a space would end the name of the program.
+        let command = if cfg!(windows) && program.contains(' ') {
+            format!("\"{program}\"")
+        } else {
+            program.clone()
+        };
+        let options = Options {
+            shell: Some(tty::Shell::new(command, shell.args.clone())),
+            working_directory: cwd.map(Path::to_path_buf).or_else(dirs::home_dir),
+            env,
+            ..Default::default()
+        };
+        let size = Size {
+            columns: 80,
+            lines: 24,
+        };
+        let pty = tty::new(&options, window_size(size, (8.0, 16.0)), id)
+            .with_context(|| format!("could not start {program}"))?;
+        #[cfg(not(windows))]
+        let shell_pid = pty.child().id();
+        #[cfg(windows)]
+        let shell_pid = pty.child_watcher().pid().map_or(0, Into::into);
+        let (tx, events) = channel();
+        let printed = Arc::new(AtomicBool::new(false));
+        let proxy = Proxy {
+            tx,
+            ctx: ctx.clone(),
+            printed: Arc::clone(&printed),
+        };
+        let term = Term::new(look.config(), &size, proxy.clone());
+        let term = Arc::new(FairMutex::new(term));
+        let event_loop = EventLoop::new(Arc::clone(&term), proxy, pty, true, false)
+            .context("could not start the terminal")?;
+        let sender = event_loop.channel();
+        event_loop.spawn();
+        Ok(Self {
+            id,
+            name: shell.name(),
+            setting: program,
+            dialect,
+            title: None,
+            term,
+            events,
+            sender,
+            size,
+            scroll_rest: 0.0,
+            mouse_cell: None,
+            shell_pid,
+            #[cfg(windows)]
+            looked: std::cell::Cell::new(None),
+            queued: VecDeque::new(),
+            queued_at: Instant::now(),
+            prompt: Cell::new(None),
+            // The programs of Linux are not processes of Windows, and the bash of Git is started
+            // by another one, which then always has a child.
+            asks_prompt: cfg!(windows) && matches!(dialect, Dialect::Wsl | Dialect::Posix),
+            last_output: None,
+            printed,
+        })
+    }
+
+    /// Whether the shell waits for a command. Unknown counts as yes.
+    pub fn is_idle(&self) -> bool {
+        let runs_program = if self.asks_prompt {
+            // Before the first command there is nothing that could run.
+            self.prompt.get().is_some() && self.before_cursor() != self.prompt.get()
+        } else {
+            self.runs_program()
+        };
+        self.queued.is_empty() && !runs_program
+    }
+
+    /// The last visible char in front of the cursor, in the same line.
+    fn before_cursor(&self) -> Option<char> {
+        let term = self.term.lock();
+        let grid = term.grid();
+        let Point { line, column } = grid.cursor.point;
+        let before = (0..column.0)
+            .rev()
+            .map(|column| grid[line][Column(column)].c);
+        before.into_iter().find(|c| !c.is_whitespace())
+    }
+
+    pub fn set_look(&self, look: Look) {
+        self.term.lock().set_options(look.config());
+    }
+
+    #[cfg(not(windows))]
+    fn runs_program(&self) -> bool {
+        foreground_is(self.shell_pid) == Some(false)
+    }
+
+    /// Looks through all processes, so it does that only a few times per second.
+    #[cfg(windows)]
+    fn runs_program(&self) -> bool {
+        const FRESH: Duration = Duration::from_millis(250);
+        match self.looked.get() {
+            Some((at, runs)) if at.elapsed() < FRESH => runs,
+            _ => {
+                let runs = crate::core::platform::has_children(self.shell_pid);
+                self.looked.set(Some((Instant::now(), runs)));
+                runs
+            }
+        }
+    }
+
+    /// Runs a command line, as soon as the shell is ready to read it.
+    pub fn submit(&mut self, line: &str) {
+        if self.queued.is_empty() {
+            self.queued_at = Instant::now();
+        }
+        self.queued.push_back(line.to_owned());
+    }
+
+    /// Sends the queued command line once the shell has printed its prompt. Typing ahead would work
+    /// as well, but shows the command twice. Returns how long to wait before asking again.
+    pub fn flush_queue(&mut self) -> Option<Duration> {
+        if self.printed.swap(false, Ordering::AcqRel) {
+            self.last_output = Some(Instant::now());
+        }
+        const QUIET: Duration = Duration::from_millis(150);
+        const PATIENCE: Duration = Duration::from_secs(8);
+        const NEXT: Duration = Duration::from_millis(40);
+        if self.queued.is_empty() {
+            return None;
+        }
+        let is_quiet = self.last_output.is_some_and(|at| at.elapsed() >= QUIET);
+        // Before the prompt, some shells print a greeting and then take their time. What arrives
+        // then can get lost. But only a prompt leaves the cursor behind its text.
+        let ready = is_quiet && self.term.lock().grid().cursor.point.column.0 > 0;
+        if ready {
+            self.prompt.set(self.before_cursor());
+        }
+        if !ready && self.queued_at.elapsed() < PATIENCE {
+            return Some(NEXT);
+        }
+        let line = self.queued.pop_front()?;
+        self.input(format!("{}\r", line.replace('\n', "\r")).into_bytes());
+        // The next one waits for the prompt after this one.
+        (self.last_output, self.queued_at) = (None, Instant::now());
+        (!self.queued.is_empty()).then_some(NEXT)
+    }
+
+    pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
+        let bytes = bytes.into();
+        if !bytes.is_empty() {
+            // Fails only after the shell has exited, when nobody is listening anymore.
+            drop(self.sender.send(Msg::Input(bytes)));
+        }
+    }
+
+    /// Sends typed input: jumps to the prompt and clears the selection, like any terminal.
+    pub fn input(&self, bytes: impl Into<Cow<'static, [u8]>>) {
+        if self.prompt.get().is_none() {
+            self.prompt.set(self.before_cursor());
+        }
+        {
+            let mut term = self.term.lock();
+            term.selection = None;
+            term.scroll_display(Scroll::Bottom);
+        }
+        self.write(bytes);
+    }
+
+    pub fn paste(&self, text: &str) {
+        let text = text.replace("\r\n", "\n");
+        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        if bracketed {
+            // An embedded end marker would let pasted text escape the brackets.
+            let clean = text.replace('\x1b', "");
+            self.input(format!("\x1b[200~{clean}\x1b[201~").into_bytes());
+        } else {
+            self.input(text.replace('\n', "\r").into_bytes());
+        }
+    }
+
+    pub fn resize(&mut self, size: Size, cell: (f32, f32)) {
+        if size == self.size {
+            return;
+        }
+        self.size = size;
+        self.term.lock().resize(size);
+        // As above: only fails once the shell is gone.
+        drop(self.sender.send(Msg::Resize(window_size(size, cell))));
+    }
+
+    pub fn size(&self) -> Size {
+        self.size
+    }
+
+    /// Clears the scrollback and asks the shell to redraw its prompt.
+    pub fn clear(&self) {
+        self.term.lock().grid_mut().clear_history();
+        self.input(vec![0x0c]);
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        self.term
+            .lock()
+            .selection_to_string()
+            .filter(|s| !s.is_empty())
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        // The thread hangs up on the shell when it stops; it may have stopped already.
+        drop(self.sender.send(Msg::Shutdown));
+    }
+}
+
+pub fn window_size(size: Size, (width, height): (f32, f32)) -> WindowSize {
+    WindowSize {
+        num_lines: size.lines as u16,
+        num_cols: size.columns as u16,
+        cell_width: width as u16,
+        cell_height: height as u16,
+    }
+}
+
+/// Escape sequence for a key that does not produce text by itself.
+pub fn encode_key(key: Key, mods: Modifiers, mode: TermMode) -> Option<Vec<u8>> {
+    let ctrl = mods.ctrl || mods.command;
+    let modifier = 1 + u8::from(mods.shift) + 2 * u8::from(mods.alt) + 4 * u8::from(ctrl);
+    let cursor = |c: char| {
+        if modifier > 1 {
+            format!("\x1b[1;{modifier}{c}")
+        } else if mode.contains(TermMode::APP_CURSOR) {
+            format!("\x1bO{c}")
+        } else {
+            format!("\x1b[{c}")
+        }
+    };
+    let tilde = |n: u8| {
+        if modifier > 1 {
+            format!("\x1b[{n};{modifier}~")
+        } else {
+            format!("\x1b[{n}~")
+        }
+    };
+    let function = |c: char| {
+        if modifier > 1 {
+            format!("\x1b[1;{modifier}{c}")
+        } else {
+            format!("\x1bO{c}")
+        }
+    };
+    let alt = |s: &str| {
+        if mods.alt {
+            format!("\x1b{s}")
+        } else {
+            s.to_owned()
+        }
+    };
+    let text = match key {
+        Key::Enter => alt("\r"),
+        Key::Tab if mods.shift => "\x1b[Z".to_owned(),
+        Key::Tab => alt("\t"),
+        // Windows translates this back into the key, and programs there know it as such.
+        Key::Backspace if ctrl && cfg!(windows) => "\x08".to_owned(),
+        Key::Backspace if ctrl => "\x17".to_owned(),
+        Key::Backspace => alt("\x7f"),
+        Key::Escape => alt("\x1b"),
+        Key::ArrowUp => cursor('A'),
+        Key::ArrowDown => cursor('B'),
+        Key::ArrowRight => cursor('C'),
+        Key::ArrowLeft => cursor('D'),
+        Key::Home => cursor('H'),
+        Key::End => cursor('F'),
+        Key::Insert => tilde(2),
+        Key::Delete => tilde(3),
+        Key::PageUp => tilde(5),
+        Key::PageDown => tilde(6),
+        Key::F1 => function('P'),
+        Key::F2 => function('Q'),
+        Key::F3 => function('R'),
+        Key::F4 => function('S'),
+        Key::F5 => tilde(15),
+        Key::F6 => tilde(17),
+        Key::F7 => tilde(18),
+        Key::F8 => tilde(19),
+        Key::F9 => tilde(20),
+        Key::F10 => tilde(21),
+        Key::F11 => tilde(23),
+        Key::F12 => tilde(24),
+        _ if ctrl => alt(&char::from(control_code(key)?).to_string()),
+        _ => return None,
+    };
+    Some(text.into_bytes())
+}
+
+fn control_code(key: Key) -> Option<u8> {
+    Some(match key {
+        Key::Space | Key::Num2 => 0x00,
+        Key::OpenBracket | Key::Num3 => 0x1b,
+        Key::Backslash | Key::Num4 => 0x1c,
+        Key::CloseBracket | Key::Num5 => 0x1d,
+        Key::Num6 => 0x1e,
+        Key::Slash | Key::Minus | Key::Num7 => 0x1f,
+        Key::Num8 => 0x7f,
+        _ => {
+            let name = key.name().as_bytes();
+            match name {
+                [c @ b'A'..=b'Z'] => c - b'A' + 1,
+                _ => return None,
+            }
+        }
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mouse {
+    Press(PointerButton),
+    Release(PointerButton),
+    /// Movement, with the button that is held.
+    Move(Option<PointerButton>),
+    WheelUp,
+    WheelDown,
+}
+
+/// Mouse report for a program that asked for one; `column` and `line` start at zero.
+pub fn encode_mouse(
+    event: Mouse,
+    (column, line): (usize, usize),
+    mods: Modifiers,
+    mode: TermMode,
+) -> Option<Vec<u8>> {
+    let button = |b: PointerButton| match b {
+        PointerButton::Primary => Some(0u8),
+        PointerButton::Middle => Some(1),
+        PointerButton::Secondary => Some(2),
+        PointerButton::Extra1 | PointerButton::Extra2 => None,
+    };
+    let sgr = mode.contains(TermMode::SGR_MOUSE);
+    let code = match event {
+        Mouse::Press(b) => button(b)?,
+        Mouse::Release(b) if sgr => button(b)?,
+        Mouse::Release(_) => 3,
+        Mouse::Move(held) => {
+            let dragging = mode.contains(TermMode::MOUSE_DRAG) && held.is_some();
+            if !(dragging || mode.contains(TermMode::MOUSE_MOTION)) {
+                return None;
+            }
+            32 + match held {
+                Some(b) => button(b)?,
+                None => 3,
+            }
+        }
+        Mouse::WheelUp => 64,
+        Mouse::WheelDown => 65,
+    };
+    let code = code + 8 * u8::from(mods.alt) + 16 * u8::from(mods.ctrl);
+    if sgr {
+        let end = if matches!(event, Mouse::Release(_)) {
+            'm'
+        } else {
+            'M'
+        };
+        return Some(format!("\x1b[<{code};{};{}{end}", column + 1, line + 1).into_bytes());
+    }
+    // The legacy encoding cannot express cells beyond 223.
+    let x = u8::try_from(column + 33).ok()?;
+    let y = u8::try_from(line + 33).ok()?;
+    Some(vec![0x1b, b'[', b'M', 32 + code, x, y])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::core::shell;
+
+    fn key(key: Key, mods: Modifiers, mode: TermMode) -> String {
+        String::from_utf8(encode_key(key, mods, mode).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn encodes_keys_like_xterm() {
+        let none = TermMode::NONE;
+        assert_eq!(key(Key::ArrowUp, Modifiers::NONE, none), "\x1b[A");
+        assert_eq!(
+            key(Key::ArrowUp, Modifiers::NONE, TermMode::APP_CURSOR),
+            "\x1bOA"
+        );
+        assert_eq!(key(Key::ArrowRight, Modifiers::CTRL, none), "\x1b[1;5C");
+        assert_eq!(key(Key::C, Modifiers::CTRL, none), "\x03");
+        assert_eq!(key(Key::Space, Modifiers::CTRL, none), "\0");
+        assert_eq!(key(Key::Backspace, Modifiers::NONE, none), "\x7f");
+        assert_eq!(key(Key::Delete, Modifiers::SHIFT, none), "\x1b[3;2~");
+        assert_eq!(encode_key(Key::A, Modifiers::NONE, none), None);
+    }
+
+    #[test]
+    fn encodes_mouse_reports() {
+        let sgr = TermMode::SGR_MOUSE | TermMode::MOUSE_REPORT_CLICK;
+        let press = Mouse::Press(PointerButton::Primary);
+        let release = Mouse::Release(PointerButton::Primary);
+        let none = Modifiers::NONE;
+        assert_eq!(
+            encode_mouse(press, (0, 4), none, sgr).unwrap(),
+            b"\x1b[<0;1;5M"
+        );
+        assert_eq!(
+            encode_mouse(release, (0, 4), none, sgr).unwrap(),
+            b"\x1b[<0;1;5m"
+        );
+        assert_eq!(encode_mouse(Mouse::Move(None), (0, 0), none, sgr), None);
+        assert_eq!(encode_mouse(press, (300, 0), none, TermMode::NONE), None);
+    }
+
+    const LOOK: Look = Look {
+        cursor: CursorStyle::Line,
+        scrollback: 100,
+    };
+
+    const SHELL: &str = if cfg!(windows) { "cmd" } else { "sh" };
+
+    #[test]
+    fn notices_running_programs() -> Result<()> {
+        let ctx = egui::Context::default();
+        let mut terminal = Terminal::spawn(&ctx, 1, &shell::find(SHELL), None, Vec::new(), LOOK)?;
+        let wait_until = |terminal: &mut Terminal, idle| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while terminal.is_idle() != idle && Instant::now() < deadline {
+                terminal.flush_queue();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            terminal.is_idle() == idle
+        };
+        // Once by the processes, once by the prompt.
+        for asks_prompt in [false, true] {
+            terminal.asks_prompt = asks_prompt;
+            assert!(wait_until(&mut terminal, true));
+            terminal.submit(if cfg!(windows) {
+                "ping -n 3 127.0.0.1"
+            } else {
+                "sleep 1"
+            });
+            assert!(!terminal.is_idle());
+            while terminal.flush_queue().is_some() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(wait_until(&mut terminal, false), "the program was missed");
+            assert!(wait_until(&mut terminal, true), "the end was missed");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn waits_for_the_prompt() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("shell");
+        // Throws away what was typed before the prompt, as PowerShell does with Enter.
+        let text = "echo Welcome; sleep 0.5; stty -icanon min 0; cat > /dev/null; stty icanon\n\
+                    for i in 1 2; do printf '> '; read line; echo \"got $line\"; sleep 0.3; done";
+        std::fs::write(&script, text)?;
+        let shell = Shell {
+            program: "/bin/sh".into(),
+            args: vec![script.display().to_string()],
+            is_substitute: false,
+        };
+        let ctx = egui::Context::default();
+        let mut terminal = Terminal::spawn(&ctx, 1, &shell, None, Vec::new(), LOOK)?;
+        terminal.submit("one");
+        terminal.submit("two");
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut screen = String::new();
+        while !screen.contains("got two") && Instant::now() < deadline {
+            terminal.flush_queue();
+            std::thread::sleep(Duration::from_millis(20));
+            let term = terminal.term.lock();
+            screen = term.grid().display_iter().map(|c| c.c).collect();
+        }
+        let words: Vec<&str> = screen.split_whitespace().collect();
+        let expected = [
+            "Welcome", ">", "one", "got", "one", ">", "two", "got", "two",
+        ];
+        assert_eq!(words, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn runs_a_real_shell() -> Result<()> {
+        let ctx = egui::Context::default();
+        let variables = vec![("DELTA_TEST".to_owned(), "42".to_owned())];
+        let mut terminal = Terminal::spawn(&ctx, 1, &shell::find(SHELL), None, variables, LOOK)?;
+        terminal.resize(
+            Size {
+                columns: 60,
+                lines: 10,
+            },
+            (8.0, 16.0),
+        );
+        let line = if cfg!(windows) {
+            "echo %DELTA_TEST%del^ta & exit 3\r"
+        } else {
+            "echo ${DELTA_TEST}del''ta; exit 3\r"
+        };
+        terminal.input(line.as_bytes());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut code = None;
+        while Instant::now() < deadline {
+            match terminal.events.recv_timeout(Duration::from_millis(50)) {
+                Ok(Event::ChildExit(status)) => code = status.code(),
+                // The last output is read between these two events.
+                Ok(Event::Exit) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(code, Some(3));
+        let term = terminal.term.lock();
+        let screen: String = term.grid().display_iter().map(|c| c.c).collect();
+        assert!(screen.contains("42delta"), "{screen}");
+        assert_eq!(term.columns(), 60);
+        Ok(())
+    }
+}
