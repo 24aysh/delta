@@ -6,7 +6,7 @@ export const site = {
 }
 
 /** The version of the files in `public/downloads`. */
-export const version = "0.1.2"
+export const version = "0.1.3"
 
 /** The names that `make package` gives them. */
 const packed = {
@@ -20,14 +20,14 @@ export const downloads = {
     name: "Linux",
     file: `/downloads/${packed.linux}`,
     megabytes: 14,
-    disk: 31,
+    disk: 32,
     system: "Ubuntu 20.04+, Debian 11+, Arch\u00a0Linux",
   },
   windows: {
     name: "Windows",
     file: `/downloads/${packed.windows}`,
     megabytes: 11,
-    disk: 23,
+    disk: 24,
     system: "Windows 10 or 11",
   },
 }
@@ -37,7 +37,11 @@ export type Platform = keyof typeof downloads
 /** What to type after the download. The commands expect the file where browsers put it. */
 export const commands: Record<Platform, { install: string; open: string }> = {
   linux: {
-    install: `tar -xzf ~/Downloads/${packed.linux} -C ~/.local --strip-components=1`,
+    // The second line is for desktops that do not have ~/.local/bin in their PATH.
+    install: [
+      `tar -xzf ~/Downloads/${packed.linux} -C ~/.local --strip-components=1 &&`,
+      'sed -i "s|^Exec=delta |Exec=$HOME/.local/bin/delta |" ~/.local/share/applications/delta.desktop',
+    ].join("\n"),
     open: "delta ~/project",
   },
   windows: {
@@ -112,5 +116,5 @@ export const making: Record<Platform, Making> = {
 export const measured = {
   seconds: { delta: 0.08, code: 1.4 },
   memory: { delta: 102, code: 1180 },
-  disk: { delta: 31, code: 953 },
+  disk: { delta: 32, code: 953 },
 }
