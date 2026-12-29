@@ -86,14 +86,14 @@ run: build
 	./$(BIN) $(ARGS)
 
 install: build
-	install -Dm 755 $(BIN) $(DESTDIR)$(PREFIX)/bin/delta
-	install -Dm 644 assets/delta.svg $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/delta.svg
-	install -Dm 644 assets/delta.desktop $(DESTDIR)$(PREFIX)/share/applications/delta.desktop
+	install -Dm 755 $(BIN) "$(DESTDIR)$(PREFIX)/bin/delta"
+	install -Dm 644 assets/delta.svg "$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/delta.svg"
+	install -Dm 644 assets/delta.desktop "$(DESTDIR)$(PREFIX)/share/applications/delta.desktop"
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/delta
-	rm -f $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/delta.svg
-	rm -f $(DESTDIR)$(PREFIX)/share/applications/delta.desktop
+	rm -f "$(DESTDIR)$(PREFIX)/bin/delta"
+	rm -f "$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/delta.svg"
+	rm -f "$(DESTDIR)$(PREFIX)/share/applications/delta.desktop"
 
 package:
 	scripts/package.sh
