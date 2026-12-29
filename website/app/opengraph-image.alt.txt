@@ -1,0 +1,1 @@
+Delta. Just a code editor. Lightning fast, built in Rust, and open before you can blink.
