@@ -197,6 +197,8 @@ colors! {
     scrollbar "scrollbarSlider.background" "#79797966" "#64646466";
     scrollbar_hover "scrollbarSlider.hoverBackground" "#646464B3" "#646464B3";
     scrollbar_active "scrollbarSlider.activeBackground" "#BFBFBF66" "#00000099";
+    minimap_error "minimap.errorHighlight" "#FF1212B3" "#FF1212B3";
+    minimap_warning "minimap.warningHighlight" "#CCA700B3" "#BF8803B3";
     minimap_slider "minimapSlider.background" "#79797933" "#64646433";
     minimap_slider_hover "minimapSlider.hoverBackground" "#64646459" "#64646459";
 

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::time::Duration;
 
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Point, Side};
@@ -18,14 +19,16 @@ use egui::{
 
 use super::draw::{self, Scrollbar};
 use super::grid::{Line, Metrics, Style};
-use super::terminal::{Mouse, Size, Terminal, encode_key, encode_mouse};
+use super::terminal::{Mouse, Size, Terminal, encode_key, encode_mouse, shape_of};
 use super::theme::Theme;
+use crate::core::settings::InactiveCursor;
 
 const PADDING: f32 = 10.0;
 
 pub struct TerminalCx<'a> {
     pub theme: &'a Theme,
     pub metrics: &'a Metrics,
+    pub inactive_cursor: InactiveCursor,
     pub id: Id,
 }
 
@@ -62,7 +65,8 @@ pub fn show(
         keyboard(ui, terminal, mode);
     }
     let menu = mouse(ui, &response, area, terminal, mode, cx);
-    paint(ui, area, terminal, cx, focused);
+    let shape = cursor_shape(ui, terminal, focused, cx.inactive_cursor);
+    paint(ui, area, terminal, cx, focused, shape);
 
     // The scrollbar works on the distance from the top of the history.
     let (history, offset) = {
@@ -477,7 +481,59 @@ pub fn readable(fg: Color32, bg: Color32) -> Color32 {
         .unwrap_or(target)
 }
 
-fn paint(ui: &Ui, area: Rect, terminal: &Terminal, cx: &TerminalCx<'_>, focused: bool) {
+/// What the cursor looks like at this moment. Asks for the next frame if it blinks.
+fn cursor_shape(
+    ui: &Ui,
+    terminal: &mut Terminal,
+    focused: bool,
+    inactive: InactiveCursor,
+) -> CursorShape {
+    const HALF: f64 = 0.5;
+    let (cursor, blinks) = {
+        let term = terminal.term.lock();
+        (
+            term.renderable_content().cursor,
+            term.cursor_style().blinking,
+        )
+    };
+    let (window_focused, now) = ui.input(|i| (i.focused, i.time));
+    if !focused || !window_focused {
+        terminal.cursor_since = None;
+        return match inactive {
+            _ if cursor.shape == CursorShape::Hidden => CursorShape::Hidden,
+            InactiveCursor::None => CursorShape::Hidden,
+            InactiveCursor::Outline => CursorShape::HollowBlock,
+            InactiveCursor::Style(style) => shape_of(style),
+        };
+    }
+    if !blinks || cursor.shape == CursorShape::Hidden {
+        return cursor.shape;
+    }
+    // Where it has just moved to, it has to be seen.
+    let since = match terminal.cursor_since {
+        Some((point, since)) if point == cursor.point => since,
+        _ => now,
+    };
+    terminal.cursor_since = Some((cursor.point, since));
+    let phase = (now - since).rem_euclid(2.0 * HALF);
+    let rest = HALF - phase % HALF;
+    ui.ctx()
+        .request_repaint_after(Duration::from_secs_f64(rest + 0.01));
+    if phase < HALF {
+        cursor.shape
+    } else {
+        CursorShape::Hidden
+    }
+}
+
+fn paint(
+    ui: &Ui,
+    area: Rect,
+    terminal: &Terminal,
+    cx: &TerminalCx<'_>,
+    focused: bool,
+    shape: CursorShape,
+) {
     let (m, theme) = (cx.metrics, cx.theme);
     let painter = ui.painter_at(area.expand2(vec2(PADDING, 2.0)));
     let term = terminal.term.lock();
@@ -525,7 +581,7 @@ fn paint(ui: &Ui, area: Rect, terminal: &Terminal, cx: &TerminalCx<'_>, focused:
         if selection.is_some_and(|s| s.contains(cell.point)) {
             bg = selection_color;
         }
-        let block = cursor.shape == CursorShape::Block && focused && cursor.point == cell.point;
+        let block = shape == CursorShape::Block && cursor.point == cell.point;
         if block {
             bg = theme.terminal_cursor;
             fg = theme.panel_bg;
@@ -598,7 +654,7 @@ fn paint(ui: &Ui, area: Rect, terminal: &Terminal, cx: &TerminalCx<'_>, focused:
         painter.rect_filled(cell_rect(l, columns), 0.0, color);
     }
     for (rect, c, color) in glyphs {
-        shape(&painter, rect, c, color);
+        paint_shape(&painter, rect, c, color);
     }
     for (line, out) in rows {
         out.paint(&painter, origin(line));
@@ -612,12 +668,7 @@ fn paint(ui: &Ui, area: Rect, terminal: &Terminal, cx: &TerminalCx<'_>, focused:
     }
     let r = cell_rect(line, cursor.point.column.0..cursor.point.column.0 + 1);
     let color = theme.terminal_cursor;
-    match cursor.shape {
-        CursorShape::Beam if !focused => {
-            let line = r.with_max_x(r.left() + 1.0);
-            painter.rect_filled(line, 0.0, color.gamma_multiply(0.6));
-        }
-        _ if !focused => draw::outline(&painter, r, 0.0, color),
+    match shape {
         CursorShape::Beam => {
             painter.rect_filled(r.with_max_x(r.left() + 2.0), 0.0, color);
         }
@@ -702,7 +753,7 @@ fn is_shape(c: char) -> bool {
         || matches!(c, '\u{E0B0}' | '\u{E0B2}')
 }
 
-fn shape(painter: &Painter, r: Rect, c: char, color: Color32) {
+fn paint_shape(painter: &Painter, r: Rect, c: char, color: Color32) {
     if let Some([x0, y0, x1, y1]) = block_part(c) {
         let at = |x: f32, y: f32| {
             let p = pos2(r.left() + r.width() * x, r.top() + r.height() * y);

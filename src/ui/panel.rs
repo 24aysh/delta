@@ -545,6 +545,7 @@ impl App {
             let cx = TerminalCx {
                 theme: &theme,
                 metrics: &metrics,
+                inactive_cursor: self.settings.terminal_cursor_inactive,
                 id,
             };
             let event = draw::region(ui, part, "terminal", |ui| {

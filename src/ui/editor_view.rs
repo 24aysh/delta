@@ -53,6 +53,8 @@ pub struct EditorCx<'a> {
     pub link: Option<Range<usize>>,
     /// A popup about the text is open, which Escape closes.
     pub popup: bool,
+    /// The find box is open above this text. Escape closes it too, as soon as nothing else uses it.
+    pub finding: bool,
 }
 
 /// The last text that was copied in Delta.
@@ -79,6 +81,7 @@ pub enum EditorEvent {
     Follow,
     /// Closes the popups about the text.
     Dismiss,
+    CloseFind,
 }
 
 struct Geometry {
@@ -573,6 +576,9 @@ pub fn show(
             dark: theme.dark,
         };
         let (rows, corner) = (&view.rows, map.rect.min);
+        // Not part of the mesh that is kept: they change without the text.
+        let marks = minimap_marks(&range, map.rect, doc, rows, cx.problems, theme);
+        ui.painter_at(map.rect).add(marks);
         map.show(ui, &mut view.scroll.y, &mut view.minimap, key, |range| {
             let mut mesh = Mesh::default();
             for (i, index) in range.enumerate() {
@@ -1168,6 +1174,53 @@ impl Minimap<'_> {
     }
 }
 
+/// Lines with changes, warnings and errors in the part of a text that a minimap shows. They are
+/// colored over the whole width, because two pixels of text are easily missed.
+fn minimap_marks(
+    range: &Range<usize>,
+    map: Rect,
+    doc: &Document,
+    rows: &Rows,
+    problems: &[Problem],
+    theme: &Theme,
+) -> Mesh {
+    const BAR: f32 = 3.0;
+    let mut mesh = Mesh::default();
+    let mut mark = |from: usize, to: usize, width: f32, color: Color32| {
+        let to = to.max(from + 1);
+        if from >= range.end || to <= range.start {
+            return;
+        }
+        let y_of = |row: usize| map.top() + (row - range.start) as f32 * MINIMAP_LINE;
+        let part = Rect::from_min_max(
+            pos2(map.left(), y_of(from.max(range.start))),
+            pos2(map.left() + width, y_of(to.min(range.end))),
+        );
+        mesh.add_colored_rect(part, color);
+    };
+    for change in &doc.changes {
+        let color = match change.kind {
+            ChangeKind::Added => theme.gutter_added,
+            ChangeKind::Modified => theme.gutter_modified,
+            ChangeKind::Deleted => theme.gutter_deleted,
+        };
+        let (from, to) = (rows.first_of(change.start), rows.first_of(change.end));
+        mark(from, to, map.width(), color.gamma_multiply(0.25));
+        mark(from, to, BAR, color);
+    }
+    // Errors come last, so that no warning in the same line hides them.
+    for (severity, color) in [
+        (Severity::Warning, theme.minimap_warning),
+        (Severity::Error, theme.minimap_error),
+    ] {
+        for problem in problems.iter().filter(|p| p.inner.severity == severity) {
+            let (from, to) = (rows.first_of(problem.line), rows.first_of(problem.line + 1));
+            mark(from, to, map.width(), color);
+        }
+    }
+    mesh
+}
+
 /// Adds one row of text to a minimap, as bars in the colors of the text.
 pub fn add_ink(
     mesh: &mut Mesh,
@@ -1426,6 +1479,11 @@ fn handle_keyboard(
                 if popup_key(key, modifiers, doc, view, cx, out) {
                     continue;
                 }
+                let plain = matches!(modifiers, Modifiers::NONE | Modifiers::SHIFT);
+                if key == Key::Escape && cx.finding && plain {
+                    out.push(EditorEvent::CloseFind);
+                    continue;
+                }
                 view.rows.sync(&doc.buffer);
                 handle_key(key, modifiers, doc, view, &edit, page, tab);
             }
@@ -1577,6 +1635,7 @@ mod tests {
     use super::*;
     use crate::core::diff;
     use crate::core::settings::Paths;
+    use crate::lsp::{Diagnostic, Encoding, Position, Span};
     use crate::ui::document::{Content, DiffView};
     use crate::ui::{App, Launch};
 
@@ -1889,5 +1948,79 @@ mod tests {
         window.toggle_wrap();
         assert_eq!(window.editor()?.1.rows.len(&Buffer::from_text("")), 1);
         Ok(())
+    }
+
+    #[test]
+    fn the_minimap_marks_changes_and_problems() -> anyhow::Result<()> {
+        let text = "line\n".repeat(1_000);
+        let mut window = Window::new(&text)?;
+        let app = &mut window.app;
+        let doc = app.docs.values_mut().next().context("no document")?;
+        doc.changes = vec![
+            change(5..8, ChangeKind::Added),
+            change(20..20, ChangeKind::Deleted),
+            change(900..950, ChangeKind::Modified),
+        ];
+        let problem = |line, severity| Diagnostic {
+            span: Span {
+                start: Position { line, character: 0 },
+                end: Position { line, character: 4 },
+            },
+            severity,
+            message: String::new(),
+            source: String::new(),
+            code: String::new(),
+            unnecessary: false,
+            deprecated: false,
+            raw: serde_json::Value::Null,
+        };
+        let items = vec![
+            problem(30, Severity::Error),
+            problem(30, Severity::Warning),
+            problem(40, Severity::Warning),
+            problem(41, Severity::Hint),
+        ];
+        let path = doc.path.clone().context("no path")?;
+        app.problems.set(1, Encoding::Utf16, path, items, Some(doc));
+
+        let (theme, map) = (
+            &app.theme,
+            Rect::from_min_size(pos2(100.0, 50.0), vec2(MINIMAP, 200.0)),
+        );
+        let problems = app.problems.of(doc);
+        let marks = |range| minimap_marks(&range, map, doc, &Rows::default(), problems, theme);
+        // Where the color of the last rectangle at a height comes from is what can be seen there.
+        let at = |mesh: &Mesh, line: usize, x: f32| {
+            let point = pos2(map.left() + x, map.top() + line as f32 * MINIMAP_LINE + 1.0);
+            mesh.vertices.chunks(4).rev().find_map(|corners| {
+                let part = Rect::from_points(&corners.iter().map(|v| v.pos).collect::<Vec<_>>());
+                part.contains(point).then(|| corners[0].color)
+            })
+        };
+        let mesh = marks(0..100);
+        assert_eq!(at(&mesh, 4, 1.0), None);
+        for line in 5..8 {
+            assert_eq!(at(&mesh, line, 1.0), Some(theme.gutter_added));
+            assert!(at(&mesh, line, 80.0).is_some());
+        }
+        assert_eq!(at(&mesh, 8, 1.0), None);
+        assert_eq!(at(&mesh, 20, 1.0), Some(theme.gutter_deleted));
+        assert_eq!(at(&mesh, 30, 80.0), Some(theme.minimap_error));
+        assert_eq!(at(&mesh, 40, 80.0), Some(theme.minimap_warning));
+        assert_eq!(at(&mesh, 41, 80.0), None);
+        // Further down, and cut off at the end of the map.
+        let mesh = marks(880..940);
+        assert_eq!(at(&mesh, 20, 1.0), Some(theme.gutter_modified));
+        assert_eq!(at(&mesh, 59, 1.0), Some(theme.gutter_modified));
+        assert_eq!(at(&mesh, 61, 1.0), None);
+        Ok(())
+    }
+
+    fn change(lines: Range<usize>, kind: ChangeKind) -> diff::Change {
+        diff::Change {
+            start: lines.start,
+            end: lines.end,
+            kind,
+        }
     }
 }

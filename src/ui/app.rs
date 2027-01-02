@@ -2555,4 +2555,155 @@ mod tests {
         window.frame();
         assert!(!shows(&window, "^C"));
     }
+
+    /// Runs a frame at a time in seconds and returns what was painted.
+    fn at(window: &mut Window, time: f64, events: Vec<egui::Event>) -> Vec<egui::Shape> {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            time: Some(time),
+            events,
+            ..RawInput::default()
+        };
+        let ctx = window.app.ctx.clone();
+        let output = ctx.run_ui(input, |ui| window.app.frame(ui));
+        output.shapes.into_iter().map(|s| s.shape).collect()
+    }
+
+    fn press(key: egui::Key) -> Vec<egui::Event> {
+        vec![egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    }
+
+    fn click(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    #[test]
+    fn escape_closes_the_find_box() {
+        let mut window = Window::new(b"{}");
+        let path = window.path("a.txt");
+        window.app.open_path(&path, false);
+        let mut time = 1.0;
+        let mut frame = |window: &mut Window, events| {
+            time += 0.1;
+            at(window, time, events);
+        };
+        let find = egui::Id::new("find-input");
+        frame(&mut window, vec![]);
+        // While its field has the focus.
+        window.app.open_find(false);
+        frame(&mut window, vec![]);
+        frame(&mut window, vec![]);
+        assert!(window.app.ctx.memory(|m| m.has_focus(find)));
+        frame(&mut window, press(egui::Key::Escape));
+        assert!(!window.app.find.open);
+        frame(&mut window, vec![]);
+        let tab = window.app.active_tab().unwrap().id;
+        let editor = App::editor_id(tab);
+        assert!(window.app.ctx.memory(|m| m.has_focus(editor)));
+
+        // From the text, which keeps its cursors then.
+        window.app.open_find(true);
+        frame(&mut window, vec![]);
+        window.app.focus_editor();
+        let (_, view) = window.app.active_editor().unwrap();
+        view.cursors.set(Selection::new(0, 3));
+        frame(&mut window, vec![]);
+        frame(&mut window, vec![]);
+        assert!(window.app.find.open);
+        frame(&mut window, press(egui::Key::Escape));
+        assert!(!window.app.find.open);
+        let (_, view) = window.app.active_editor().unwrap();
+        assert_eq!(view.cursors.primary(), Selection::new(0, 3));
+        frame(&mut window, vec![]);
+        frame(&mut window, press(egui::Key::Escape));
+        let (_, view) = window.app.active_editor().unwrap();
+        assert!(view.cursors.primary().is_empty());
+
+        // Not while something else is open that Escape is for.
+        window.app.open_find(false);
+        frame(&mut window, vec![]);
+        frame(&mut window, vec![]);
+        window.app.run(Cmd::CommandPalette);
+        frame(&mut window, press(egui::Key::Escape));
+        assert!(window.app.find.open && window.app.quick.is_none());
+    }
+
+    #[test]
+    fn a_double_click_below_the_files_makes_a_new_one() {
+        let mut window = Window::new(b"{}");
+        let folder = window.dir.path().to_path_buf();
+        window.app.explorer.set_root(Some(folder.clone()));
+        window.app.root = Some(folder);
+        at(&mut window, 1.0, vec![]);
+        at(&mut window, 1.1, vec![]);
+        let tree = window.app.ctx.read_response(App::explorer_id()).unwrap();
+        let pos = tree.rect.center_bottom() - egui::vec2(0.0, 20.0);
+        at(&mut window, 1.2, click(pos, true));
+        at(&mut window, 1.25, click(pos, false));
+        let edit = egui::Id::new("explorer-edit");
+        let is_editing = |window: &Window| window.app.ctx.memory(|m| m.has_focus(edit));
+        at(&mut window, 1.3, vec![]);
+        assert!(!is_editing(&window));
+        at(&mut window, 1.35, click(pos, true));
+        at(&mut window, 1.4, click(pos, false));
+        at(&mut window, 1.45, vec![]);
+        at(&mut window, 1.5, vec![egui::Event::Text("new.py".into())]);
+        assert!(is_editing(&window));
+        at(&mut window, 1.55, press(egui::Key::Enter));
+        at(&mut window, 1.6, vec![]);
+        assert!(window.path("new.py").is_file());
+        let (doc, _) = window.app.active_editor().unwrap();
+        assert!(doc.path.as_ref().unwrap().ends_with("new.py"));
+    }
+
+    #[test]
+    fn only_the_terminal_in_use_has_a_cursor() {
+        let mut window = Window::new(b"{}");
+        window.app.new_terminal(false, None);
+        let color = window.app.theme.terminal_cursor;
+        let shows = |shapes: &[egui::Shape]| {
+            shapes.iter().any(|shape| {
+                matches!(shape, egui::Shape::Rect(r)
+                    if r.fill == color && r.rect.width() == 2.0 && r.rect.height() > 10.0)
+            })
+        };
+        let mut time = 1.0;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // The shell may still move the cursor, and it does not blink while it moves.
+        let mut seen = Vec::new();
+        while !seen.ends_with(&[true, true, false, false, true, true]) {
+            assert!(Instant::now() < deadline, "{seen:?}");
+            std::thread::sleep(Duration::from_millis(20));
+            time += 0.25;
+            seen.push(shows(&at(&mut window, time, vec![])));
+        }
+        let path = window.path("a.txt");
+        window.app.open_path(&path, false);
+        window.app.focus_editor();
+        let active = window.app.panel.active_terminal().unwrap();
+        at(&mut window, time + 0.01, vec![]);
+        for _ in 0..8 {
+            time += 0.25;
+            at(&mut window, time, vec![]);
+            let terminal = window.app.panel.get(active).unwrap();
+            assert!(terminal.cursor_since.is_none());
+        }
+    }
 }

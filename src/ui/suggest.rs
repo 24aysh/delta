@@ -591,7 +591,7 @@ pub fn show(ui: &Ui, suggest: &mut Suggest, place: &Place<'_>) -> bool {
                 ..
             } = &*suggest;
             let selected = *selected;
-            let reveal = Some(selected).filter(|_| draw::wheel(ui, rect).y == 0.0);
+            let reveal = (draw::wheel(ui, rect).y == 0.0).then_some(selected);
             let font = fonts::editor(font_size);
             let mut scroll = suggest.scroll;
             list.show(

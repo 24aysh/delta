@@ -50,8 +50,9 @@ Studio Installer.
 ## What it does
 
 - **Editing:** several cursors, undo, find and replace with regular expressions, bracket matching,
-  minimap, split editors, tabs with preview, auto save. Files that were open come back,
-  and so does unsaved text if Delta or the computer stopped unexpectedly.
+  split editors, tabs with preview, auto save, and a minimap that shows where changes, warnings and
+  errors are. Files that were open come back, and so does unsaved text if Delta or the computer
+  stopped unexpectedly.
 - **Word wrap:** `Alt+Z` or View > Word Wrap. Long lines then continue on the next row, below their
   indentation. It is the setting `editor.wordWrap`, so it stays on until you turn it off.
 - **Markdown preview:** `Ctrl+Shift+V`, or `Ctrl+K V` to have it beside the text, where it follows
@@ -138,7 +139,9 @@ shells without a prompt of their own: a theme, Starship or a `PS1` in your files
 with arguments in the setting, such as `bash -i`, also keeps its usual prompt.
 
 The cursor of the terminal is a line. `"terminal.integrated.cursorStyle"` can also be `"block"` or
-`"underline"`.
+`"underline"`. It blinks in the terminal that gets the keys; the others show none. To change that, set
+`"terminal.integrated.cursorBlinking"` to `false`, or `"terminal.integrated.cursorStyleInactive"` to
+`"outline"`.
 
 ## Python environments
 

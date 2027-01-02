@@ -17,6 +17,7 @@ use super::menu::{Menu, item};
 use super::preview::previewed;
 use super::theme::Theme;
 use super::{codicon, file_icons};
+use crate::core::diff::Row;
 use crate::core::files;
 use crate::core::platform;
 use crate::core::wrap::Rows;
@@ -232,12 +233,14 @@ impl App {
             problems: self.problems.of(doc),
             link: link.map(|l| l.range.clone()),
             popup,
+            finding: active_group && self.find.open,
         };
         let events = draw::region(ui, rect, "text", |ui| {
             editor_view::show(ui, rect, doc, &mut tab.view, &mut cx)
         });
         let (mut suggest, mut choices, mut edited) = (None, false, false);
         let (mut accepted, mut call, mut follow, mut dismiss) = (None, None, false, false);
+        let mut close_find = false;
         for event in events {
             match event {
                 EditorEvent::Edited => {
@@ -250,6 +253,7 @@ impl App {
                 EditorEvent::Call(c) => call = Some(c),
                 EditorEvent::Follow => follow = true,
                 EditorEvent::Dismiss => dismiss = true,
+                EditorEvent::CloseFind => close_find = true,
                 EditorEvent::ContextMenu(pos) => {
                     let run = |label: &str, cmd: Cmd| item(label, Action::Run(cmd));
                     self.menu = Some(Menu::at(
@@ -296,6 +300,9 @@ impl App {
         }
         if follow {
             self.follow_link();
+        }
+        if close_find {
+            self.close_find();
         }
         if active_group && self.find.open {
             self.show_find(ui, rect);
@@ -1041,11 +1048,9 @@ fn show_diff(
         } else {
             &mut diff.old
         };
-        let line_of = |row: usize| {
-            let row = diff.rows[row];
-            if new_side { row.new } else { row.old }
-        };
-        let until = (first..last).filter_map(line_of).max().map_or(0, |l| l + 1);
+        let line_of = |row: &Row| if new_side { row.new } else { row.old };
+        let shown = diff.rows.get(first..last).unwrap_or_default();
+        let until = shown.iter().filter_map(line_of).max().map_or(0, |l| l + 1);
         if side.advance(until, theme) {
             ui.ctx().request_repaint();
         }
@@ -1055,14 +1060,14 @@ fn show_diff(
         let text = part.with_min_x(part.left() + gutter);
         let text_painter = ui.painter_at(text);
         let columns = 0..((shift + text.width()) / m.width) as usize + 2;
-        for row in first..last {
+        for (row, parts) in (first..).zip(shown) {
             let y = (rect.top() + row as f32 * m.height - view.scroll.y).round();
             let r = Rect::from_min_size(pos2(part.left(), y), vec2(part.width(), m.height));
-            let Some(line) = line_of(row) else {
+            let Some(line) = line_of(parts) else {
                 draw::fill(&painter, r, theme.diff_fill.gamma_multiply(0.4));
                 continue;
             };
-            let changed = diff.rows[row].changed;
+            let changed = parts.changed;
             if changed {
                 let color = if new_side {
                     theme.diff_added

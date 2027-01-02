@@ -128,9 +128,8 @@ fn distributions() -> Vec<String> {
 /// Reads the names, which come as UTF-16 unless the user has changed that.
 fn read_distributions(list: &[u8]) -> Vec<String> {
     let text = if list.contains(&0) {
-        let units = list
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+        let (pairs, _) = list.as_chunks::<2>();
+        let units = pairs.iter().map(|pair| u16::from_le_bytes(*pair));
         String::from_utf16_lossy(&units.collect::<Vec<_>>())
     } else {
         String::from_utf8_lossy(list).into_owned()

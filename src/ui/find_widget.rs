@@ -25,6 +25,9 @@ pub struct FindWidget {
     pub current: Option<usize>,
     error: Option<String>,
     focus: bool,
+    /// The last click or key was for the box. Its fields do not tell: a click on one of the buttons
+    /// takes the focus away from them, and so does Escape, before anybody gets to see that key.
+    in_use: bool,
 }
 
 impl FindWidget {
@@ -59,6 +62,7 @@ impl App {
 
     pub(super) fn close_find(&mut self) {
         self.find.open = false;
+        self.find.in_use = false;
         self.focus_editor();
     }
 
@@ -253,18 +257,27 @@ impl App {
         let replace_id = Id::new("replace-input");
         let in_find = ui.memory(|m| m.has_focus(find_id));
         let in_replace = ui.memory(|m| m.has_focus(replace_id));
+        let pressed = ui.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()));
+        if let Some(at) = pressed.flatten() {
+            self.find.in_use = rect.contains(at);
+        } else if ui.memory(|m| m.focused().is_some()) {
+            self.find.in_use = in_find || in_replace;
+        }
+        let is_covered = self.menu.is_some() || self.quick.is_some() || self.dialog.is_some();
+        if self.find.in_use
+            && !is_covered
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            return self.close_find();
+        }
         if in_find || in_replace {
-            let (close, next, previous, all) = ui.input_mut(|i| {
+            let (next, previous, all) = ui.input_mut(|i| {
                 (
-                    i.consume_key(Modifiers::NONE, Key::Escape),
                     i.consume_key(Modifiers::NONE, Key::Enter),
                     i.consume_key(Modifiers::SHIFT, Key::Enter),
                     i.consume_key(Modifiers::CTRL | Modifiers::ALT, Key::Enter),
                 )
             });
-            if close {
-                return self.close_find();
-            }
             if all {
                 self.replace_all();
             } else if in_replace && next {

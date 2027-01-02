@@ -333,6 +333,9 @@ impl App {
         if background.clicked() {
             self.explorer.selected = None;
         }
+        if background.double_clicked() {
+            self.actions.push(Action::NewFileIn(root.to_path_buf()));
+        }
         if background.secondary_clicked()
             && let Some(pos) = background.interact_pointer_pos()
         {

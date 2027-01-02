@@ -58,6 +58,14 @@ pub enum CursorStyle {
     Underline,
 }
 
+/// What is left of the cursor in a terminal that does not get the keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InactiveCursor {
+    None,
+    Outline,
+    Style(CursorStyle),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub color_theme: String,
@@ -100,6 +108,8 @@ pub struct Settings {
     pub terminal_font_ligatures: bool,
     pub terminal_line_height: f32,
     pub terminal_cursor: CursorStyle,
+    pub terminal_cursor_blink: bool,
+    pub terminal_cursor_inactive: InactiveCursor,
     pub terminal_shell: String,
     pub terminal_scrollback: usize,
     /// Keys like Ctrl+K Ctrl+T work in the terminal too, instead of going to the shell.
@@ -155,6 +165,8 @@ impl Default for Settings {
             terminal_font_ligatures: false,
             terminal_line_height: 0.0,
             terminal_cursor: CursorStyle::Line,
+            terminal_cursor_blink: true,
+            terminal_cursor_inactive: InactiveCursor::None,
             terminal_shell: shell::DEFAULT.to_owned(),
             terminal_scrollback: 10_000,
             terminal_chords: true,
@@ -302,6 +314,20 @@ impl Settings {
                 _ => CursorStyle::Line,
             })
         );
+        set!(
+            terminal_cursor_blink,
+            boolean("terminal.integrated.cursorBlinking")
+        );
+        set!(
+            terminal_cursor_inactive,
+            string("terminal.integrated.cursorStyleInactive").map(|s| match s.as_str() {
+                "outline" => InactiveCursor::Outline,
+                "block" => InactiveCursor::Style(CursorStyle::Block),
+                "line" => InactiveCursor::Style(CursorStyle::Line),
+                "underline" => InactiveCursor::Style(CursorStyle::Underline),
+                _ => InactiveCursor::None,
+            })
+        );
         set!(terminal_shell, string("terminal.integrated.shell"));
         set!(
             terminal_scrollback,
@@ -388,6 +414,9 @@ const TEMPLATE: &str = r#"// Delta settings. Changes apply as soon as you save t
     // "terminal.integrated.fontWeight": 400,
     // "line", "block" or "underline"
     // "terminal.integrated.cursorStyle": "line",
+    // "terminal.integrated.cursorBlinking": true,
+    // In a terminal that is not in use; also "outline", "line", "block" or "underline":
+    // "terminal.integrated.cursorStyleInactive": "none",
     // "terminal.integrated.scrollback": 10000,
     // false gives Ctrl+K back to the shell:
     // "terminal.integrated.allowChords": true,
@@ -845,6 +874,13 @@ mod tests {
         let block = Settings::parse(r#"{"terminal.integrated.cursorStyle": "block"}"#).unwrap();
         let styles = [settings.terminal_cursor, block.terminal_cursor];
         assert_eq!(styles, [CursorStyle::Line, CursorStyle::Block]);
+        assert!(settings.terminal_cursor_blink);
+        assert_eq!(settings.terminal_cursor_inactive, InactiveCursor::None);
+        let other = r#"{"terminal.integrated.cursorBlinking": false,
+            "terminal.integrated.cursorStyleInactive": "outline"}"#;
+        let other = Settings::parse(other).unwrap();
+        assert!(!other.terminal_cursor_blink);
+        assert_eq!(other.terminal_cursor_inactive, InactiveCursor::Outline);
         assert!(!python.python_activates_terminals);
     }
 

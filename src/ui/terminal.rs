@@ -164,6 +164,7 @@ impl Dimensions for Size {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Look {
     pub cursor: CursorStyle,
+    pub blinks: bool,
     pub scrollback: usize,
 }
 
@@ -171,24 +172,28 @@ impl Look {
     pub fn of(settings: &Settings) -> Self {
         Self {
             cursor: settings.terminal_cursor,
+            blinks: settings.terminal_cursor_blink,
             scrollback: settings.terminal_scrollback,
         }
     }
 
     fn config(self) -> Config {
-        let shape = match self.cursor {
-            CursorStyle::Line => CursorShape::Beam,
-            CursorStyle::Block => CursorShape::Block,
-            CursorStyle::Underline => CursorShape::Underline,
-        };
         Config {
             scrolling_history: self.scrollback,
             default_cursor_style: ansi::CursorStyle {
-                shape,
-                blinking: false,
+                shape: shape_of(self.cursor),
+                blinking: self.blinks,
             },
             ..Default::default()
         }
+    }
+}
+
+pub fn shape_of(cursor: CursorStyle) -> CursorShape {
+    match cursor {
+        CursorStyle::Line => CursorShape::Beam,
+        CursorStyle::Block => CursorShape::Block,
+        CursorStyle::Underline => CursorShape::Underline,
     }
 }
 
@@ -205,6 +210,8 @@ pub struct Terminal {
     size: Size,
     /// Fraction of a line left over from smooth scrolling.
     pub scroll_rest: f32,
+    /// Where the cursor is while it is shown, and since when. It starts to blink from then on.
+    pub cursor_since: Option<(Point, f64)>,
     /// Cell the mouse was last reported at.
     pub mouse_cell: Option<(usize, usize)>,
     /// Process id of the shell.
@@ -310,6 +317,7 @@ impl Terminal {
             sender,
             size,
             scroll_rest: 0.0,
+            cursor_since: None,
             mouse_cell: None,
             shell_pid,
             #[cfg(windows)]
@@ -688,6 +696,7 @@ mod tests {
 
     const LOOK: Look = Look {
         cursor: CursorStyle::Line,
+        blinks: true,
         scrollback: 100,
     };
 
